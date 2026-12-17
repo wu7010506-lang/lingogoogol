@@ -1,0 +1,133 @@
+"""Run bench-pipeline against the offline mock and print one line per run.
+
+Everything stays on 127.0.0.1; no Google account or credential is involved.
+
+    python run_bench.py --exe <bench-pipeline.exe> --work <scratch dir> \
+        --src big --client workers=128,batch=100 --server createMs=500
+
+--client and --server take comma separated name=value pairs that are passed on
+to bench_pipeline.cpp and mock_google_h2.mjs.
+"""
+import argparse
+import json
+import os
+import pathlib
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+
+
+def pairs(text):
+    return [item.split("=", 1) for item in (text or "").split(",") if item]
+
+
+def certificate(work, openssl):
+    """A throwaway self-signed certificate that only the benchmark trusts."""
+    key, cert = work / "mock-key.pem", work / "mock-cert.pem"
+    if not cert.exists():
+        config = work / "openssl.cnf"
+        config.write_text("[req]\ndistinguished_name=dn\n[dn]\n", encoding="ascii")
+        subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key),
+                        "-out", str(cert), "-days", "365", "-subj", "/CN=127.0.0.1", "-addext",
+                        "subjectAltName=IP:127.0.0.1", "-config", str(config)],
+                       check=True, stderr=subprocess.DEVNULL)
+    return key, cert
+
+
+def sample_data(work, name):
+    """big: incompressible media-like files; small: many mixed little files."""
+    root = work / "data" / name
+    if root.exists():
+        return root
+    if name == "big":
+        root.mkdir(parents=True)
+        for index, size in enumerate((90, 40, 20)):
+            (root / f"video{index}.bin").write_bytes(os.urandom(size * 1000 * 1000))
+    elif name == "small":
+        rng = random.Random(7)
+        for index in range(1500):
+            folder = root / f"d{index // 100:02}" / f"s{index // 10 % 10}"
+            folder.mkdir(parents=True, exist_ok=True)
+            size = int(min(200000, max(60, rng.lognormvariate(8.5, 1.4))))
+            half = size // 2
+            (folder / f"f{index % 10}.dat").write_bytes(os.urandom(half) + (b"abcdef0123" * (size // 10 + 1))[:size - half])
+    else:
+        raise SystemExit(f"unknown sample data: {name}")
+    return root
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--exe", required=True)
+    parser.add_argument("--work", required=True)
+    parser.add_argument("--src", default="big")
+    parser.add_argument("--client", default="")
+    parser.add_argument("--server", default="")
+    parser.add_argument("--port", type=int, default=8443)
+    parser.add_argument("--label", default="")
+    parser.add_argument("--path", default="", help="extra directories for DLL lookup")
+    parser.add_argument("--openssl", default="openssl")
+    parser.add_argument("--keep", action="store_true")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args()
+
+    work = pathlib.Path(args.work).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    key, cert = certificate(work, args.openssl)
+    source = pathlib.Path(args.src) if pathlib.Path(args.src).exists() else sample_data(work, args.src)
+    run = work / f"run-{os.getpid()}"
+    (run / "certs").mkdir(parents=True)
+    shutil.copy(cert, run / "certs" / "ca-bundle.crt")
+
+    log = open(run / "mock.log", "w", encoding="utf-8")
+    command = ["node", "--max-old-space-size=2048", str(HERE / "mock_google_h2.mjs"), "--port", str(args.port),
+               "--key", str(key), "--cert", str(cert)]
+    for name, value in pairs(args.server):
+        command += [f"--{name}", value]
+    server = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        for _ in range(100):
+            if "mock ready" in (run / "mock.log").read_text(encoding="utf-8"):
+                break
+            if server.poll() is not None:
+                raise SystemExit("mock failed: " + (run / "mock.log").read_text(encoding="utf-8"))
+            time.sleep(0.1)
+        client = [args.exe, "--host", f"https://127.0.0.1:{args.port}",
+                  # Relative: argv of the client is in the ANSI code page.
+                  "--src", os.path.relpath(source.resolve(), run)]
+        for name, value in pairs(args.client):
+            client += [f"--{name}", value]
+        environment = dict(os.environ, PATH=args.path + os.pathsep + os.environ["PATH"])
+        result = subprocess.run(client, cwd=run, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        text = result.stdout.decode("utf-8", "replace")
+        (run / "client.log").write_text(text, encoding="utf-8")
+        if args.verbose:
+            print(text)
+        lines = [line for line in text.splitlines() if re.match(r"RESULT|VERIFY|BENCH", line)]
+        for line in lines or text.splitlines()[-5:]:
+            print(f"{args.label or args.client}: {line}")
+        for line in text.splitlines():
+            if line.startswith("SERVER "):
+                stats = json.loads(line[7:])
+                print("    server: creates/s={createsPerSecond:.0f} lanesPeak={lanesPeak} sessions={sessions} batches={batches}"
+                      " singles={singles} creates={creates} dup={duplicates} 403={rateLimited} 500={failedBatches}"
+                      " sent={sent:.0f}MB".format(sent=stats["uplinkBytes"] / 1e6, **stats))
+        if result.returncode:
+            print(f"    exit code {result.returncode}; logs kept in {run}")
+            args.keep = True
+        return result.returncode
+    finally:
+        server.terminate()
+        server.wait()
+        log.close()
+        if not args.keep:
+            shutil.rmtree(run, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

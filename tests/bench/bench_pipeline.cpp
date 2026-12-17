@@ -1,0 +1,299 @@
+// Drives the real upload/download pipeline without a window, against
+// mock_google_h2.mjs. It answers one question: how many MB/s does this client
+// reach when Google takes as long as it really does?
+//
+// The working directory must contain certs/ca-bundle.crt that trusts the mock.
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <windows.h>
+#include <psapi.h>
+#include <timeapi.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/bio.h>
+#include <nlohmann/json.hpp>
+
+import std;
+import external.curl;
+import lgo.io;
+import storage.encode;
+import storage.state;
+import storage.http;
+import storage.google;
+import storage.kernel;
+
+namespace
+{
+    using clock_type = std::chrono::steady_clock;
+
+    auto generate_rsa_pem() -> std::string
+    {
+        std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{EVP_RSA_gen(2048), &EVP_PKEY_free};
+        std::unique_ptr<BIO, decltype(&BIO_free)> bio{BIO_new(BIO_s_mem()), &BIO_free};
+        if (!key || !bio || !PEM_write_bio_PrivateKey(bio.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr))
+            throw std::runtime_error{"Cannot generate a throwaway key."};
+        char* data{};
+        const auto size = BIO_get_mem_data(bio.get(), &data);
+        return {data, static_cast<std::size_t>(size)};
+    }
+
+    auto post(const std::string& host, const std::string& path, const std::string& body) -> std::string
+    {
+        curl_easy_t easy;
+        easy.host_set(host);
+        easy.path_set(path);
+        easy.method_post(body);
+        easy.run();
+        return easy.payload();
+    }
+
+    auto seconds_of(const FILETIME& time) -> double
+    {
+        ULARGE_INTEGER value{};
+        value.LowPart = time.dwLowDateTime;
+        value.HighPart = time.dwHighDateTime;
+        return static_cast<double>(value.QuadPart) / 1e7;
+    }
+    auto thread_cpu() -> double
+    {
+        FILETIME a{}, b{}, kernel{}, user{};
+        GetThreadTimes(GetCurrentThread(), &a, &b, &kernel, &user);
+        return seconds_of(kernel) + seconds_of(user);
+    }
+    auto process_cpu() -> double
+    {
+        FILETIME a{}, b{}, kernel{}, user{};
+        GetProcessTimes(GetCurrentProcess(), &a, &b, &kernel, &user);
+        return seconds_of(kernel) + seconds_of(user);
+    }
+    auto private_mb() -> double
+    {
+        PROCESS_MEMORY_COUNTERS_EX info{};
+        info.cb = sizeof(info);
+        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&info), sizeof(info));
+        return static_cast<double>(info.PrivateUsage) / 1e6;
+    }
+
+    struct options_t
+    {
+        std::map<std::string, std::string> values;
+        auto text(const std::string& key, std::string fallback) const -> std::string
+        {
+            const auto found = values.find(key);
+            return found == values.end() ? fallback : found->second;
+        }
+        auto number(const std::string& key, double fallback) const -> double
+        {
+            const auto found = values.find(key);
+            return found == values.end() ? fallback : std::stod(found->second);
+        }
+        auto count(const std::string& key, std::size_t fallback) const -> std::size_t
+        { return static_cast<std::size_t>(number(key, static_cast<double>(fallback))); }
+    };
+
+    struct result_t
+    {
+        double seconds{}, bytes{}, gui_cpu{}, cpu{}, peak_mb{}, longest_frame_ms{};
+        std::size_t peak_active{};
+        bool completed{};
+        std::string reason;
+    };
+
+    // Reproduces the window's frame loop: a fixed time budget per frame on the
+    // thread that also draws, with the rest of the frame spent waiting.
+    auto pump(load_state_t& state, const std::shared_ptr<load_task_t>& task, const options_t& options,
+              const std::atomic_uint64_t& raw_bytes) -> result_t
+    {
+        const auto workers = state.m_settings.worker_count;
+        const auto frame = std::chrono::duration_cast<clock_type::duration>(
+            std::chrono::duration<double>{1. / options.number("fps", 60)});
+        const auto budget = std::chrono::duration_cast<clock_type::duration>(
+            std::chrono::duration<double, std::milli>{options.number("budget-ms", 2)});
+        const auto timeout = std::chrono::duration<double>{options.number("timeout", 900)};
+        const bool verbose = options.number("verbose", 1) != 0;
+
+        curl_multi_worker_t multi;
+        std::vector<google_easy_t> idle(workers);
+        result_t result;
+        const auto start = clock_type::now();
+        const auto cpu_start = process_cpu(), gui_start = thread_cpu();
+        const auto bytes_start = raw_bytes.load();
+        auto next = start, report = start + std::chrono::seconds{1};
+        auto last_bytes = bytes_start;
+        while (task->m_result == task_result_t::active)
+        {
+            const auto begin = clock_type::now();
+            if (begin - start > timeout) { result.reason = "timeout"; break; }
+            if (task->m_control->paused && !task->m_control->user_paused)
+            { result.reason = "paused: " + task->m_control->reason(); break; }
+            const auto deadline = begin + budget;
+            multi.run();
+            for (std::size_t n{}; n < 256 && clock_type::now() < deadline && multi.ready_nonempty(); ++n)
+            {
+                auto easy = multi.ready_get_unique();
+                transfer_end(&state, easy);
+                idle.push_back(std::move(dynamic_cast<google_easy_t&>(*easy)));
+            }
+            load_pipeline_poll(&state);
+            for (std::size_t n{}; n < 256 && !idle.empty() && clock_type::now() < deadline; ++n)
+            {
+                if (!transfer_begin(&state, multi, std::move(idle.back()), nullptr)) break;
+                idle.pop_back();
+            }
+            collect_finished_tasks(state, multi);
+
+            const auto end = clock_type::now();
+            result.longest_frame_ms = std::max(result.longest_frame_ms,
+                std::chrono::duration<double, std::milli>{end - begin}.count());
+            result.peak_active = std::max(result.peak_active, workers - std::min(workers, idle.size()));
+            if (end >= report)
+            {
+                const auto bytes = raw_bytes.load();
+                const auto memory = private_mb();
+                result.peak_mb = std::max(result.peak_mb, memory);
+                if (verbose)
+                    std::println("{:6.1f}s {:6.2f} MB/s  active={} budget={:.0f}MB rss={:.0f}MB total={:.1f}MB",
+                        std::chrono::duration<double>{end - start}.count(), static_cast<double>(bytes - last_bytes) / 1e6,
+                        workers - std::min(workers, idle.size()),
+                        static_cast<double>(state.m_payload_budget->used()) / 1e6, memory,
+                        static_cast<double>(bytes - bytes_start) / 1e6);
+                std::fflush(stdout);
+                last_bytes = bytes;
+                report += std::chrono::seconds{1};
+            }
+            next += frame;
+            if (next < end) next = end;
+            std::this_thread::sleep_until(next);
+        }
+        result.seconds = std::chrono::duration<double>{clock_type::now() - start}.count();
+        result.bytes = static_cast<double>(raw_bytes.load() - bytes_start);
+        result.gui_cpu = thread_cpu() - gui_start;
+        result.cpu = process_cpu() - cpu_start;
+        result.peak_mb = std::max(result.peak_mb, private_mb());
+        result.completed = task->m_result == task_result_t::completed;
+        if (!result.completed && result.reason.empty())
+            result.reason = "result " + std::to_string(static_cast<int>(task->m_result));
+        multi.stop();
+        return result;
+    }
+
+    auto show(std::string_view label, const result_t& r) -> void
+    {
+        std::println("RESULT {} {} {:.2f} MB/s  {:.1f} MB in {:.1f} s  peak_active={} peak_mem={:.0f}MB "
+                     "main_thread={:.0f}% process={:.0f}% longest_frame={:.0f}ms{}",
+            label, r.completed ? "ok" : "FAILED", r.bytes / 1e6 / r.seconds, r.bytes / 1e6, r.seconds,
+            r.peak_active, r.peak_mb, 100 * r.gui_cpu / r.seconds, 100 * r.cpu / r.seconds, r.longest_frame_ms,
+            r.reason.empty() ? "" : "  (" + r.reason + ")");
+        std::fflush(stdout);
+    }
+
+    auto tree_digest(const std::filesystem::path& root) -> std::map<std::string, std::string>
+    {
+        std::map<std::string, std::string> out;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator{root})
+            out[lgo::path_utf8(std::filesystem::relative(entry.path(), root))] = entry.is_directory()
+                ? std::string{"dir"}
+                : std::to_string(entry.file_size()) + ":" + storage_file_prefix_sha256(entry.path(), entry.file_size());
+        return out;
+    }
+}
+
+int main(int argc, char** argv)
+{
+    try
+    {
+        options_t options;
+        for (int i{1}; i + 1 < argc; i += 2) options.values[std::string{argv[i]}.substr(2)] = argv[i + 1];
+        WSADATA wsa{};
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+        timeBeginPeriod(1);
+
+        const auto host = options.text("host", "https://127.0.0.1:8443");
+        const auto source = std::filesystem::absolute(lgo::utf8_path(options.text("src", "src")));
+        google_account_t::set_token_endpoint_for_test(host + "/token");
+        google_easy_t::set_api_host_for_test(host);
+        google_batch_t::gzip_enabled_set(options.number("gzip", 1) != 0);
+        post(host, "/__seed", nlohmann::json{{"root-id", {
+            {"name", nlohmann::json{{"name", "folder_root"}, {"parent", "null"}, {"parent_account", "null"},
+                                    {"next", "null"}, {"next_account", "null"}}.dump()},
+            {"description", "[]"}}}}.dump());
+
+        const auto pem = generate_rsa_pem();
+        const auto projects = options.count("projects", 5), total = options.count("accounts", 33);
+        std::atomic_bool close{};
+        auto session = std::make_shared<storage_session_t>();
+        std::vector<std::shared_ptr<blob_queue_t>> queues;
+        for (std::size_t i{}; i < total; ++i)
+        {
+            const auto email = std::format("sa{:02}@bench-p{}.iam.gserviceaccount.com", i, i % projects);
+            auto account = std::make_shared<google_account_t>(email, pem);
+            auto queue = std::make_shared<blob_queue_t>(std::filesystem::path{"blob_queue"} / std::format("{:02}", i),
+                                                        account.get(), &close);
+            if (!i)
+            {
+                session->account = account;
+                session->queue = queue;
+                session->address = session->root_account = account->address();
+            }
+            session->accounts[email] = account;
+            session->queues[email] = queue;
+            queues.push_back(queue);
+        }
+        session->storage_id = "bench";
+        session->root_path = "roots/bench";
+        session->root = "root-id";
+        session->remember("root-id", session->address, "folder");
+
+        load_state_t state;
+        state.m_session = session;
+        state.m_settings.batch_request = true;
+        state.m_settings.batch_size = options.count("batch", 100);
+        state.m_settings.worker_count = options.count("workers", 128);
+        state.m_settings.content_zstd = options.number("zstd", 1) != 0;
+        state.m_settings.network_retries = -1;
+
+        begin_task(&state, session, std::filesystem::is_directory(source) ? "upload-folder" : "upload-file",
+                   lgo::path_utf8(source), "root-id");
+        const auto upload = state.m_task_list.front();
+        const auto sent = pump(state, upload, options, state.m_upload_raw_bytes);
+        show("upload", sent);
+        bool ok{sent.completed};
+
+        if (ok && options.number("download", 0) != 0)
+        {
+            google_easy_t request;
+            std::string root{"root-id"};
+            const auto entries = list_folder_content(request, &root, session.get());
+            const auto id = entries.at(0).at("id").get<std::string>();
+            const auto target = std::filesystem::absolute("downloaded");
+            const bool folder = std::filesystem::is_directory(source);
+            begin_task(&state, session, folder ? "download-folder" : "download-file", lgo::path_utf8(target), id);
+            const auto received = pump(state, state.m_task_list.back(), options, state.m_download_raw_bytes);
+            show("download", received);
+            ok = received.completed;
+            if (ok)
+            {
+                const bool same = folder ? tree_digest(source) == tree_digest(target)
+                    : storage_file_prefix_sha256(source, std::filesystem::file_size(source)) ==
+                      storage_file_prefix_sha256(target, std::filesystem::file_size(target));
+                std::println("VERIFY {}", same ? "identical" : "DIFFERENT");
+                ok = same;
+            }
+        }
+        std::println("SERVER {}", post(host, "/__stats", "{}"));
+        state.m_upload_prefetch->cancel_owner(upload->m_control);
+        state.m_task_list.clear();
+        state.m_finished_tasks.clear();
+        close = true;
+        for (auto& queue : queues) queue->stop();
+        for (auto& [unused, account] : session->accounts) account->stop();
+        timeEndPeriod(1);
+        return ok ? 0 : 1;
+    }
+    catch (const std::exception& error)
+    {
+        std::println("BENCH FAILED: {}", error.what());
+        return 2;
+    }
+}

@@ -50,4 +50,8 @@ if(LGO_BUILD_CONTENT_TESTS)
     add_executable(stage7-journal-gc-test "${PROJECT_SOURCE_DIR}/tests/stage7_journal_gc.cpp")
     target_link_libraries(stage7-journal-gc-test PRIVATE common lgo.GUI.misc storage.kernel storage.google storage.http storage.state storage.encode external.curl external.OpenSSL lgo.io ws2_32)
     add_test(NAME stage7-journal-gc COMMAND stage7-journal-gc-test)
+
+    # Throughput under realistic service times; run by tests/bench/run_bench.py, not by ctest.
+    add_executable(bench-pipeline "${PROJECT_SOURCE_DIR}/tests/bench/bench_pipeline.cpp")
+    target_link_libraries(bench-pipeline PRIVATE common lgo.GUI.misc storage.kernel storage.google storage.http storage.state storage.encode external.curl external.OpenSSL lgo.io ws2_32 psapi winmm)
 endif()

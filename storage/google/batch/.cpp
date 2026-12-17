@@ -234,7 +234,7 @@ auto google_batch_t::method_post() -> void
     }
 
     m_direct = false;
-    m_gzip = batch_gzip.load() && m_host=="https://www.googleapis.com" && m_path=="/batch/drive/v3";
+    m_gzip = batch_gzip.load() && m_host==default_api_host() && m_path=="/batch/drive/v3";
     body_generate();
     header_set("Content-Type", "multipart/mixed; boundary=" + m_boundary);
     m_header.erase("Content-Encoding");
