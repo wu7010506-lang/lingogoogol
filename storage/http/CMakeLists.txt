@@ -8,6 +8,7 @@ target_sources(
             .cppm
 )
 
+add_subdirectory(network)
 add_subdirectory(curl)
 add_subdirectory(request)
 add_subdirectory(response)
@@ -18,6 +19,7 @@ target_link_libraries(
         common
     PUBLIC
         storage.http.curl
+        storage.http.network
         storage.http.request
         storage.http.response
 )

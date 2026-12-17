@@ -45,6 +45,10 @@ namespace
     constexpr std::size_t commit_bytes{8ULL * 1024 * 1024};
     // Memory of one encoded request besides its content.
     constexpr std::size_t object_overhead{1200};
+    // What may wait for the line. A queue in front of a slow line only makes every request
+    // older: Google needs its time after the last byte has arrived, and all of it is sent
+    // again if the connection breaks. This is enough for the next second of a fast one.
+    constexpr std::uint64_t line_bytes{16ULL * 1024 * 1024};
 
     auto divide_up(std::uint64_t value, std::uint64_t by) -> std::uint64_t { return (value + by - 1) / by; }
     auto page_count(std::uint64_t chunks) -> std::uint64_t
@@ -1127,7 +1131,7 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
             complete_already.swap(run->complete_already);
         }
         incomplete = !run->planning && !run->objects && !(run->problems.empty() && task.m_problems.empty());
-        if (run->ready && failure.empty())
+        if (run->ready && failure.empty() && curl_easy_t::read_t::unsent() < line_bytes)
         {
             // Full batches while requests outnumber the free slots, smaller ones when
             // they do not: the last requests then finish sooner.

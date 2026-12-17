@@ -44,12 +44,18 @@ export
             std::uint64_t m_pieces_size{};
             std::size_t m_piece{};
             std::uint64_t m_piece_offset{};
+            bool m_counted{};
 
+            ~read_t() { count(false); }
             auto size() const -> std::uint64_t
             { return m_pieces.empty() ? static_cast<std::uint64_t>(m_payload.size()) : m_pieces_size; }
             auto assign(std::string payload) -> void;
             auto assign(std::vector<std::shared_ptr<const std::string>> pieces) -> void;
             auto seek(std::uint64_t position) -> void;
+            // What curl has not taken yet of the bodies that are counted. Those are the
+            // bodies of all requests that a worker is sending or about to send.
+            auto count(bool value) -> void;
+            static auto unsent() -> std::uint64_t;
         };
 
         struct write_t

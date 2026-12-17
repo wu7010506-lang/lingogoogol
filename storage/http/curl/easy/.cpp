@@ -13,9 +13,19 @@ import lgo.dev;
 import lgo.io.file;
 
 import storage.http.curl.curl;
+import storage.http.network;
 
 namespace
 {
+    // Of requests without a task that could interrupt them.
+    auto open_socket(void*, curlsocktype, curl_sockaddr* address) -> curl_socket_t
+    {
+        return static_cast<curl_socket_t>(
+            network_socket(address->family, address->socktype, address->protocol, &address->addr));
+    }
+
+    std::atomic_int64_t unsent_bytes{};
+
     // llvm-mingw libc++ does not provide atomic<shared_ptr<T>>. Protect the
     // filter itself; release the lock before formatting or writing diagnostics.
     std::mutex http_log_mutex;
@@ -110,28 +120,48 @@ auto log_http_error_exchange(long code, std::string_view request, std::string_vi
 
 auto curl_easy_t::read_t::assign(std::string payload) -> void
 {
+    const bool counted{std::exchange(m_counted, false)};
+    if (counted) unsent_bytes -= static_cast<std::int64_t>(size() - m_progress);
     m_payload = std::move(payload);
     m_pieces.clear();
     m_pieces_size = 0;
     seek(0);
+    count(counted);
 }
 
 auto curl_easy_t::read_t::assign(std::vector<std::shared_ptr<const std::string>> pieces) -> void
 {
+    const bool counted{std::exchange(m_counted, false)};
+    if (counted) unsent_bytes -= static_cast<std::int64_t>(size() - m_progress);
     m_payload.clear();
     m_pieces = std::move(pieces);
     m_pieces_size = 0;
     for (const auto& piece : m_pieces) m_pieces_size += piece->size();
     seek(0);
+    count(counted);
 }
 
 auto curl_easy_t::read_t::seek(std::uint64_t position) -> void
 {
+    const auto before{m_progress};
     m_progress = std::min(position, size());
+    if (m_counted) unsent_bytes += static_cast<std::int64_t>(before) - static_cast<std::int64_t>(m_progress);
     m_piece = 0;
     m_piece_offset = m_progress;
     while (m_piece < m_pieces.size() && m_piece_offset >= m_pieces[m_piece]->size())
         m_piece_offset -= m_pieces[m_piece++]->size();
+}
+
+auto curl_easy_t::read_t::count(bool value) -> void
+{
+    if (std::exchange(m_counted, value) == value) return;
+    const auto rest{static_cast<std::int64_t>(size() - m_progress)};
+    unsent_bytes += value ? rest : -rest;
+}
+
+auto curl_easy_t::read_t::unsent() -> std::uint64_t
+{
+    return static_cast<std::uint64_t>(std::max<std::int64_t>(0, unsent_bytes));
 }
 
 auto curl_easy_t::log_http_response() const -> void
@@ -237,6 +267,7 @@ auto curl_easy_t::configure_transport() -> void
     api_curl(curl_easy_setopt(m_interface, CURLOPT_TCP_KEEPIDLE, 30L));
     api_curl(curl_easy_setopt(m_interface, CURLOPT_TCP_KEEPINTVL, 15L));
     api_curl(curl_easy_setopt(m_interface, CURLOPT_TCP_KEEPCNT, 4L));
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_OPENSOCKETFUNCTION, &open_socket));
     return;
 }
 
@@ -912,6 +943,7 @@ auto curl_easy_t::read_callback(char* dest, std::size_t, std::size_t size, void*
             }
         }
         src->m_progress += copied;
+        if (src->m_counted) unsent_bytes -= static_cast<std::int64_t>(copied);
         return copied;
     }
     size = std::min(size, static_cast<std::size_t>(src->m_payload.size() - src->m_progress));
@@ -919,6 +951,7 @@ auto curl_easy_t::read_callback(char* dest, std::size_t, std::size_t size, void*
     {
         std::memcpy(dest, src->m_payload.data() + src->m_progress, size);
         src->m_progress += size;
+        if (src->m_counted) unsent_bytes -= static_cast<std::int64_t>(size);
     }
     return size;
 }
@@ -1004,7 +1037,7 @@ auto curl_easy_t::update_socket_hooks() -> void
     if (!m_interface) return;
     if (!m_control && !m_secondary_control)
     {
-        api_curl(curl_easy_setopt(m_interface, CURLOPT_OPENSOCKETFUNCTION, nullptr));
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_OPENSOCKETFUNCTION, &open_socket));
         api_curl(curl_easy_setopt(m_interface, CURLOPT_CLOSESOCKETFUNCTION, nullptr));
         api_curl(curl_easy_setopt(m_interface, CURLOPT_NOPROGRESS, 1L));
         return;
@@ -1022,6 +1055,7 @@ auto curl_easy_t::update_socket_hooks() -> void
             const auto sock = dispatch->primary->socket_open(address->family, address->socktype, address->protocol);
             if (sock == static_cast<std::uintptr_t>(-1))
                 return static_cast<curl_socket_t>(sock);
+            network_pin(sock, &address->addr);
             if (dispatch->secondary)
             {
                 bool already_cancelled{};

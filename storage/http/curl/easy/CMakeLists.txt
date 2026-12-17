@@ -19,4 +19,5 @@ target_link_libraries(
         lgo.dev
         lgo.io.file
         storage.http.curl.curl
+        storage.http.network
 )

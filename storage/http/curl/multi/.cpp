@@ -103,6 +103,7 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
             easy.release_dispatch_slot(false, false);
             easy.m_suspended = !easy.cancelled();
             if (easy.m_suspended) easy.suspend_sync_pending();
+            curl_easy_multi_access_t::read_get(easy)->count(false);
             m_ready.emplace(*entry);
             entry = m_active.erase(entry);
         }
@@ -113,6 +114,8 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
     {
         if (cancelled && cancelled->load()) return 0;
         auto& easy{ *m_added.at(*entry) };
+        // While it waits, for another attempt or for its account, others may use the line.
+        curl_easy_multi_access_t::read_get(easy)->count(false);
         const bool failure_park = easy.m_park_on_failure && easy.m_control && easy.m_control->paused;
         if (easy.cancelled() || easy.interrupted() || failure_park)
         {
@@ -219,6 +222,7 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
             easy.release_dispatch_slot(false, false);
             throw;
         }
+        curl_easy_multi_access_t::read_get(easy)->count(true);
         m_active.emplace(*entry);
         entry = m_waiting.erase(entry);
     }
@@ -241,6 +245,7 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
                     const CURLcode curl_result{ message->data.result };
                     std::unique_ptr<curl_easy_t>& easy_ptr{ m_added[easy_handle] };
                     curl_easy_multi_access_t::curl_result_get(*easy_ptr) = curl_result;
+                    curl_easy_multi_access_t::read_get(*easy_ptr)->count(false);
                     bool successful{ true };
                     bool handle_removed{ false };
                     try

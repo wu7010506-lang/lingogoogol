@@ -16,6 +16,7 @@ import std;
 import storage.state;
 import storage.encode;
 import storage.http.curl.easy;
+import storage.http.network;
 
 namespace
 {
@@ -352,8 +353,12 @@ namespace
         curl_easy_setopt(easy.get(),CURLOPT_XFERINFODATA,control.get());
         curl_easy_setopt(easy.get(),CURLOPT_OPENSOCKETFUNCTION,+[](void* p,curlsocktype,
             struct curl_sockaddr* address)->curl_socket_t
-        { return static_cast<curl_socket_t>(static_cast<request_control_t*>(p)->socket_open(
-            address->family,address->socktype,address->protocol)); });
+        {
+            const auto socket = static_cast<request_control_t*>(p)->socket_open(
+                address->family,address->socktype,address->protocol);
+            network_pin(socket,&address->addr);
+            return static_cast<curl_socket_t>(socket);
+        });
         curl_easy_setopt(easy.get(),CURLOPT_OPENSOCKETDATA,control.get());
         curl_easy_setopt(easy.get(),CURLOPT_CLOSESOCKETFUNCTION,+[](void* p,curl_socket_t socket)->int
         { return static_cast<request_control_t*>(p)->socket_close(socket); });
