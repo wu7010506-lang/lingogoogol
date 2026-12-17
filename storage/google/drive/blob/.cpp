@@ -54,7 +54,7 @@ namespace
         return { data.dump(), std::move(verify) };
     }
 
-    // JSON string literal. Base64URL content, the common case, needs no escaping.
+    // JSON string literal. Encoded content, the common case, needs no escaping.
     auto append_json_string(std::string& out, const std::string& text) -> void
     {
         const bool plain = std::ranges::all_of(text, [](unsigned char c)

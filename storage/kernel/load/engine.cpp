@@ -88,9 +88,9 @@ namespace
             auto there = name_of(remote), here = name_of(local);
             if (there.at("parent") != here.at("parent") || there.value("name", "") != here.value("name", ""))
                 return existing_blob_t::foreign;
-            // The compressor may have changed since, so compare what is inside.
+            // The encoding may have changed since, so compare what is inside.
             for (auto* name : {&there, &here})
-                for (const auto* key : {"c", "r"}) name->erase(key);
+                for (const auto* key : {"c", "r", "e", "t"}) name->erase(key);
             return there == here && same_data(remote, local) ? existing_blob_t::same : existing_blob_t::outdated;
         }
         catch (const std::exception&) { return existing_blob_t::foreign; }
