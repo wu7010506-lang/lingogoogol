@@ -205,6 +205,16 @@ auto google_rate_limiter_t::record_success(const std::string& project, const std
         if (bucket.window == 0) bucket.window = init_win;
         bucket.auth_degraded_until = {};
         if (clear_quota) bucket.quota_exhausted_until = {};
+        // Slow start: until the first limit is seen, a window that is really in
+        // use doubles every round. One slot per round would need minutes to reach
+        // the rate the server accepts.
+        if (bucket.last_shrink == std::chrono::steady_clock::time_point{} &&
+            bucket.inflight * 2 >= bucket.window)
+        {
+            bucket.success_streak = 0;
+            bucket.window = std::min(max_win, bucket.window + 1);
+            return;
+        }
         if (++bucket.success_streak >= bucket.window)
         {
             bucket.success_streak = 0;

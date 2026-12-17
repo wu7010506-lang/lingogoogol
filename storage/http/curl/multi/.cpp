@@ -33,9 +33,12 @@ curl_multi_t::curl_multi_t()
         throw;
     }
     api_curlm(curl_multi_setopt(m_interface, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX));
-    api_curlm(curl_multi_setopt(m_interface, CURLMOPT_MAX_HOST_CONNECTIONS, 8L));
-    api_curlm(curl_multi_setopt(m_interface, CURLMOPT_MAX_TOTAL_CONNECTIONS, 16L));
-    api_curlm(curl_multi_setopt(m_interface, CURLMOPT_MAXCONNECTS, 16L));
+    // Google runs the parts of a batch one after another, so throughput comes
+    // from how many requests are in flight. 16 x 32 streams never queues the
+    // configured request slots, while one lost connection only repeats 32.
+    api_curlm(curl_multi_setopt(m_interface, CURLMOPT_MAX_HOST_CONNECTIONS, 16L));
+    api_curlm(curl_multi_setopt(m_interface, CURLMOPT_MAX_TOTAL_CONNECTIONS, 24L));
+    api_curlm(curl_multi_setopt(m_interface, CURLMOPT_MAXCONNECTS, 24L));
     api_curlm(curl_multi_setopt(m_interface, CURLMOPT_MAX_CONCURRENT_STREAMS, 32L));
     return;
 }
@@ -172,25 +175,31 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
         }
         try
         {
+            // Take the slot first: rebuilding headers and consulting the journal
+            // for every request that merely waits for a slot would repeat on
+            // each pass of this loop.
+            if (!easy.acquire_dispatch_slot())
+            {
+                ++entry;
+                continue;
+            }
             if (easy.replay())
             {
+                easy.release_dispatch_slot(false, false);
                 m_ready.emplace(*entry);
                 entry = m_waiting.erase(entry);
                 continue;
             }
             if (!easy.prepare())
             {
-                ++entry;
-                continue;
-            }
-            if (!easy.acquire_dispatch_slot())
-            {
+                easy.release_dispatch_slot(false, false);
                 ++entry;
                 continue;
             }
         }
         catch (const std::exception &error)
         {
+            easy.release_dispatch_slot(false, false);
             lgo::log_file("Request preparation failed: " + std::string{error.what()} +
                 " " + easy.error_context() + "\n");
             if (!easy.m_control)

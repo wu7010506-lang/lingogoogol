@@ -20,12 +20,12 @@ export
 
     struct google_rate_limiter_config_t
     {
-        std::size_t sa_init{ 8 };
+        std::size_t sa_init{ 12 };
         std::size_t sa_min{ 1 };
         std::size_t sa_max{ 32 };
-        std::size_t proj_init{ 24 };
+        std::size_t proj_init{ 48 };
         std::size_t proj_min{ 2 };
-        std::size_t proj_max{ 96 };
+        std::size_t proj_max{ 256 };
         std::chrono::milliseconds shrink_debounce{ 500 };
     };
 

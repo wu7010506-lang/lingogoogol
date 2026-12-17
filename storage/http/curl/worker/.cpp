@@ -114,6 +114,7 @@ struct curl_multi_worker_t::implementation_t
             std::map<group_key_t, std::unique_ptr<curl_multi_t>> multis;
             std::map<CURL*, curl_multi_t*> active;
             std::map<group_key_t, std::chrono::steady_clock::time_point> last_used;
+            std::chrono::steady_clock::time_point next_snapshot{};
             while (!stopping)
             {
                 std::deque<std::unique_ptr<curl_easy_t>> additions;
@@ -159,7 +160,13 @@ struct curl_multi_worker_t::implementation_t
                     }
                 }
                 if (stopping) break;
-                for (auto [key, multi] : active) snapshot.emplace(key, multi->read_progress(key));
+                // Progress only feeds diagnostics. Copying it on every wakeup would
+                // cost more than curl itself once hundreds of requests are active.
+                if (const auto now{std::chrono::steady_clock::now()}; now >= next_snapshot)
+                {
+                    next_snapshot = now + std::chrono::milliseconds{200};
+                    for (auto [key, multi] : active) snapshot.emplace(key, multi->read_progress(key));
+                }
                 // Paused task caches must release their idle connections too.
                 std::erase_if(multis, [&](const auto& entry)
                 {

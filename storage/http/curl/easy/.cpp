@@ -108,11 +108,37 @@ auto log_http_error_exchange(long code, std::string_view request, std::string_vi
         " response=[" + redact_http_secrets(std::string{response}) + "]\n");
 }
 
+auto curl_easy_t::read_t::assign(std::string payload) -> void
+{
+    m_payload = std::move(payload);
+    m_pieces.clear();
+    m_pieces_size = 0;
+    seek(0);
+}
+
+auto curl_easy_t::read_t::assign(std::vector<std::shared_ptr<const std::string>> pieces) -> void
+{
+    m_payload.clear();
+    m_pieces = std::move(pieces);
+    m_pieces_size = 0;
+    for (const auto& piece : m_pieces) m_pieces_size += piece->size();
+    seek(0);
+}
+
+auto curl_easy_t::read_t::seek(std::uint64_t position) -> void
+{
+    m_progress = std::min(position, size());
+    m_piece = 0;
+    m_piece_offset = m_progress;
+    while (m_piece < m_pieces.size() && m_piece_offset >= m_pieces[m_piece]->size())
+        m_piece_offset -= m_pieces[m_piece++]->size();
+}
+
 auto curl_easy_t::log_http_response() const -> void
 {
     if (!http_error_log_matches(m_response_code)) return;
     std::string request{ m_verb + " " + m_host + sanitize_drive_path(m_path) +
-        " (" + std::to_string(request_body().size()) + "B)" };
+        " (" + std::to_string(m_read->m_pieces.empty() ? request_body().size() : m_read->size()) + "B)" };
     std::string response{ "HTTP " + std::to_string(m_response_code) +
         " (" + std::to_string(m_write ? m_write->m_payload.size() : 0) + "B)" };
     if (m_retry_after)
@@ -182,6 +208,11 @@ auto curl_easy_t::configure_transport() -> void
     api_curl(curl_easy_setopt(m_interface, CURLOPT_DEBUGFUNCTION, &debug_callback));
     #endif
     api_curl(curl_easy_setopt(m_interface, CURLOPT_TIMEOUT, 300L));
+    // Reused requests clear the total limit above, and a healthy batch on a slow
+    // uplink may legitimately exceed it. Abort only a transfer that stops moving:
+    // otherwise one lost response would occupy its slot until the task ends.
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_LOW_SPEED_LIMIT, 1L));
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_LOW_SPEED_TIME, 180L));
     api_curl(curl_easy_setopt(m_interface, CURLOPT_CONNECTTIMEOUT, 100L));
     const auto* version = curl_version_info(CURLVERSION_NOW);
     if (version && (version->features & CURL_VERSION_HTTP2) != 0)
@@ -198,6 +229,7 @@ auto curl_easy_t::configure_transport() -> void
     api_curl(curl_easy_setopt(m_interface, CURLOPT_TCP_KEEPALIVE, 1L));
     api_curl(curl_easy_setopt(m_interface, CURLOPT_TCP_KEEPIDLE, 30L));
     api_curl(curl_easy_setopt(m_interface, CURLOPT_TCP_KEEPINTVL, 15L));
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_TCP_KEEPCNT, 4L));
     return;
 }
 
@@ -309,7 +341,7 @@ auto curl_easy_t::bind_transport(CURL* handle) -> void
     {
         api_curl(curl_easy_setopt(handle, CURLOPT_POST, 1L));
         api_curl(curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE_LARGE,
-            static_cast<curl_off_t>(m_read->m_payload.size())));
+            static_cast<curl_off_t>(m_read->size())));
     }
     else if (m_verb == "PATCH")
     {
@@ -432,7 +464,7 @@ auto curl_easy_t::method_get() -> void
 {
     m_verb = "GET";
     m_cache_key.clear();
-    m_read->m_payload.clear();
+    m_read->assign(std::string{});
     method();
     if (m_interface)
     {
@@ -449,18 +481,30 @@ auto curl_easy_t::method_post(std::string payload) -> void
     m_verb = "POST";
     m_cache_key.clear();
     method();
-    m_read->m_progress = 0;
-    m_read->m_payload = payload;
-    if (m_interface)
-    {
-        api_curl(curl_easy_setopt(m_interface, CURLOPT_CUSTOMREQUEST, nullptr));
-        api_curl(curl_easy_setopt(m_interface, CURLOPT_UPLOAD, 0L));
-        //When setting CURLOPT_POST to 1, libcurl automatically sets CURLOPT_NOBODY and CURLOPT_HTTPGET to 0.
-        api_curl(curl_easy_setopt(m_interface, CURLOPT_POST, 1L));
-        api_curl(curl_easy_setopt(m_interface, CURLOPT_POSTFIELDSIZE_LARGE,
-            static_cast<curl_off_t>(m_read->m_payload.size())));
-    }
+    m_read->assign(std::move(payload));
+    configure_post();
     return;
+}
+
+auto curl_easy_t::method_post(std::vector<std::shared_ptr<const std::string>> pieces) -> void
+{
+    m_verb = "POST";
+    m_cache_key.clear();
+    method();
+    m_read->assign(std::move(pieces));
+    configure_post();
+    return;
+}
+
+auto curl_easy_t::configure_post() -> void
+{
+    if (!m_interface) return;
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_CUSTOMREQUEST, nullptr));
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_UPLOAD, 0L));
+    //When setting CURLOPT_POST to 1, libcurl automatically sets CURLOPT_NOBODY and CURLOPT_HTTPGET to 0.
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_POST, 1L));
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_POSTFIELDSIZE_LARGE,
+        static_cast<curl_off_t>(m_read->size())));
 }
 
 auto curl_easy_t::method_patch(std::string payload) -> void
@@ -468,8 +512,7 @@ auto curl_easy_t::method_patch(std::string payload) -> void
     m_verb = "PATCH";
     m_cache_key.clear();
     method();
-    m_read->m_progress = 0;
-    m_read->m_payload = payload;
+    m_read->assign(std::move(payload));
     if (m_interface)
     {
         api_curl(curl_easy_setopt(m_interface, CURLOPT_CUSTOMREQUEST, "PATCH"));
@@ -806,7 +849,7 @@ auto curl_easy_t::pending_verification() const -> bool
 
 auto curl_easy_t::resume() -> void
 {
-    m_read->m_progress = 0;
+    m_read->seek(0);
     m_write->m_progress = 0;
     m_write->m_payload.clear();
     m_curl_result = CURLE_OK;
@@ -845,6 +888,25 @@ auto curl_easy_t::debug_callback(CURL*, curl_infotype type, char*, std::size_t s
 auto curl_easy_t::read_callback(char* dest, std::size_t, std::size_t size, void* src_void) -> std::size_t
 {
     auto src{ static_cast<read_t*>(src_void) };
+    if (!src->m_pieces.empty())
+    {
+        std::size_t copied{};
+        while (copied < size && src->m_piece < src->m_pieces.size())
+        {
+            const auto& piece{ *src->m_pieces[src->m_piece] };
+            const auto count{ std::min(size - copied, static_cast<std::size_t>(piece.size() - src->m_piece_offset)) };
+            std::memcpy(dest + copied, piece.data() + src->m_piece_offset, count);
+            copied += count;
+            src->m_piece_offset += count;
+            if (src->m_piece_offset == piece.size())
+            {
+                ++src->m_piece;
+                src->m_piece_offset = 0;
+            }
+        }
+        src->m_progress += copied;
+        return copied;
+    }
     size = std::min(size, static_cast<std::size_t>(src->m_payload.size() - src->m_progress));
     if (size)
     {
@@ -857,20 +919,21 @@ auto curl_easy_t::read_callback(char* dest, std::size_t, std::size_t size, void*
 auto curl_easy_t::seek_callback(void* read_void, curl_off_t offset, int origin) -> int
 {
     auto read{ static_cast<read_t*>(read_void) };
+    auto position{ static_cast<std::int64_t>(offset) };
     switch (origin)
     {
         case SEEK_SET:
         {
-            read->m_progress = 0;
             break;
         }
         case SEEK_CUR:
         {
+            position += static_cast<std::int64_t>(read->m_progress);
             break;
         }
         case SEEK_END:
         {
-            read->m_progress = read->m_payload.size();
+            position += static_cast<std::int64_t>(read->size());
             break;
         }
         default:
@@ -878,7 +941,7 @@ auto curl_easy_t::seek_callback(void* read_void, curl_off_t offset, int origin) 
             throw;
         }
     }
-    read->m_progress += offset;
+    read->seek(static_cast<std::uint64_t>(std::max<std::int64_t>(0, position)));
     return CURL_SEEKFUNC_OK;
 }
 

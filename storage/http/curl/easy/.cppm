@@ -38,6 +38,18 @@ export
         {
             std::string m_payload{};
             std::uint64_t m_progress{};
+            // Optional scatter body: immutable buffers sent back to back in
+            // place of m_payload. Large prepared bodies are shared, not copied.
+            std::vector<std::shared_ptr<const std::string>> m_pieces{};
+            std::uint64_t m_pieces_size{};
+            std::size_t m_piece{};
+            std::uint64_t m_piece_offset{};
+
+            auto size() const -> std::uint64_t
+            { return m_pieces.empty() ? static_cast<std::uint64_t>(m_payload.size()) : m_pieces_size; }
+            auto assign(std::string payload) -> void;
+            auto assign(std::vector<std::shared_ptr<const std::string>> pieces) -> void;
+            auto seek(std::uint64_t position) -> void;
         };
 
         struct write_t
@@ -82,6 +94,7 @@ export
 
         auto method_get() -> void;
         auto method_post(std::string payload) -> void;
+        auto method_post(std::vector<std::shared_ptr<const std::string>> pieces) -> void;
         auto method_patch(std::string payload) -> void;
         auto verb() const -> const std::string& { return m_verb; }
 
@@ -171,6 +184,7 @@ export
       public:
         auto checkpoint_key() const -> const std::string& { return m_cache_key; }
       protected:
+        auto configure_post() -> void;
         // Logical body for diagnostics and stable checkpoints, even if encoded on wire.
         virtual auto request_body() const -> const std::string&;
         auto configure_transport() -> void;
