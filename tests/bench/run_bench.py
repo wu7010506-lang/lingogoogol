@@ -1,6 +1,7 @@
 """Run bench-pipeline against the offline mock and print one line per run.
 
-Everything stays on 127.0.0.1; no Google account or credential is involved.
+Everything stays on 127.0.0.1; no Google account or credential is involved,
+except with --live (see below).
 
     python run_bench.py --exe <bench-pipeline.exe> --work <scratch dir> \
         --src big --client workers=128,batch=100 --server createMs=500
@@ -11,8 +12,14 @@ to bench_pipeline.cpp and mock_google_h2.mjs.
 --crash upload=3,download=2 kills the client 3 s into the upload, starts it
 again, and kills it once more 2 s into the download. The last client has to
 finish with identical files.
+
+--live <installation>/key --ca <bundle> measures the real Google with the
+accounts of an installation instead. The run directory live-<name of the data>
+is always kept: root.json in it names the folder that holds everything the run
+has created. Nothing is deleted on Google.
 """
 import argparse
+import collections
 import json
 import os
 import pathlib
@@ -70,6 +77,52 @@ def sample_data(work, name):
     return root
 
 
+def run_client(args, client, run):
+    environment = dict(os.environ, PATH=args.path + os.pathsep + os.environ["PATH"])
+    for name, value in pairs(args.client):
+        client += [f"--{name}", value]
+    text = ""
+    for crash in pairs(args.crash) + [None]:
+        extra = [f"--crash-{crash[0]}", crash[1]] if crash else []
+        result = subprocess.run(client + extra, cwd=run, env=environment, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT)
+        text += result.stdout.decode("utf-8", "replace")
+        if result.returncode != 77:
+            break
+    (run / "client.log").write_text(text, encoding="utf-8")
+    if args.verbose:
+        print(text)
+    lines = [line for line in text.splitlines() if re.match(r"RESULT|VERIFY|BENCH|CRASH", line)]
+    for line in lines or text.splitlines()[-5:]:
+        print(f"{args.label or args.client}: {line}")
+    return result.returncode, text
+
+
+def live(args, work):
+    """The real server. Prints how often it refused something, and why."""
+    source = pathlib.Path(args.src) if pathlib.Path(args.src).exists() else sample_data(work, args.src)
+    run = work / f"live-{source.name}"
+    (run / "certs").mkdir(parents=True, exist_ok=True)
+    shutil.copy(args.ca, run / "certs" / "ca-bundle.crt")
+    for name in ("uploaded", "http.log"):  # a new upload below the same root
+        if not args.resume:
+            (run / name).unlink(missing_ok=True)
+    if not args.resume:
+        shutil.rmtree(run / "downloaded", ignore_errors=True)
+    code, _ = run_client(args, [args.exe, "--live", os.path.relpath(pathlib.Path(args.live).resolve(), run),
+                                "--src", os.path.relpath(source.resolve(), run)], run)
+    log = run / "http.log"
+    found = collections.Counter()
+    if log.exists():
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            status = re.search(r"status=(\d+)", line)
+            if status:
+                reason = re.search(r"\((\w+)\)\]", line)
+                found[f"{status[1]} {reason[1] if reason else ''}".strip()] += 1
+    print("    refused or failed:", dict(found) or "nothing")
+    return code
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True)
@@ -83,11 +136,16 @@ def main():
     parser.add_argument("--openssl", default="openssl")
     parser.add_argument("--crash", default="")
     parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--live", default="", help="key directory of an installation: use the real Google")
+    parser.add_argument("--ca", default="", help="CA bundle for --live")
+    parser.add_argument("--resume", action="store_true", help="continue the previous --live run")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
 
     work = pathlib.Path(args.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
+    if args.live:
+        return live(args, work)
     key, cert = certificate(work, args.openssl)
     source = pathlib.Path(args.src) if pathlib.Path(args.src).exists() else sample_data(work, args.src)
     run = work / f"run-{os.getpid()}"
@@ -110,33 +168,17 @@ def main():
         client = [args.exe, "--host", f"https://127.0.0.1:{args.port}",
                   # Relative: argv of the client is in the ANSI code page.
                   "--src", os.path.relpath(source.resolve(), run)]
-        for name, value in pairs(args.client):
-            client += [f"--{name}", value]
-        environment = dict(os.environ, PATH=args.path + os.pathsep + os.environ["PATH"])
-        text = ""
-        for crash in pairs(args.crash) + [None]:
-            extra = [f"--crash-{crash[0]}", crash[1]] if crash else []
-            result = subprocess.run(client + extra, cwd=run, env=environment, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT)
-            text += result.stdout.decode("utf-8", "replace")
-            if result.returncode != 77:
-                break
-        (run / "client.log").write_text(text, encoding="utf-8")
-        if args.verbose:
-            print(text)
-        lines = [line for line in text.splitlines() if re.match(r"RESULT|VERIFY|BENCH|CRASH", line)]
-        for line in lines or text.splitlines()[-5:]:
-            print(f"{args.label or args.client}: {line}")
+        code, text = run_client(args, client, run)
         for line in text.splitlines():
             if line.startswith("SERVER "):
                 stats = json.loads(line[7:])
                 print("    server: creates/s={createsPerSecond:.0f} lanesPeak={lanesPeak} sessions={sessions} batches={batches}"
                       " singles={singles} creates={creates} dup={duplicates} 403={rateLimited} 500={failedBatches}"
                       " sent={sent:.0f}MB".format(sent=stats["uplinkBytes"] / 1e6, **stats))
-        if result.returncode:
-            print(f"    exit code {result.returncode}; logs kept in {run}")
+        if code:
+            print(f"    exit code {code}; logs kept in {run}")
             args.keep = True
-        return result.returncode
+        return code
     finally:
         server.terminate()
         server.wait()

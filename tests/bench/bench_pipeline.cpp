@@ -3,6 +3,11 @@
 // reach when Google takes as long as it really does?
 //
 // The working directory must contain certs/ca-bundle.crt that trusts the mock.
+//
+// --live <key directory of an installation> uses the real Google with the
+// service accounts registered there. Everything goes below a root folder of its
+// own that the first run creates (root.json); no existing folder is touched and
+// nothing is deleted.
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
@@ -99,6 +104,20 @@ namespace
         std::string reason;
     };
 
+    // What the limiter currently allows, for judging a real server.
+    auto limiter_text(const storage_session_t& session) -> std::string
+    {
+        std::size_t window{}, busy{}, cooling{};
+        for (const auto& [address, unused] : session.accounts)
+        {
+            const auto health = google_rate_limiter_t::instance().health(account_project(address), address);
+            window += health.window;
+            busy += health.inflight;
+            cooling += health.in_cooldown || health.quota_exhausted || health.auth_degraded;
+        }
+        return std::format("window={} inflight={} cooling={}", window, busy, cooling);
+    }
+
     // Reproduces the window's frame loop: a fixed time budget per frame on the
     // thread that also draws, with the rest of the frame spent waiting.
     auto pump(load_state_t& state, const std::shared_ptr<load_task_t>& task, const options_t& options,
@@ -161,11 +180,11 @@ namespace
                 const auto memory = private_mb();
                 result.peak_mb = std::max(result.peak_mb, memory);
                 if (verbose)
-                    std::println("{:6.1f}s {:6.2f} MB/s  active={} budget={:.0f}MB rss={:.0f}MB total={:.1f}MB",
+                    std::println("{:6.1f}s {:6.2f} MB/s  active={} budget={:.0f}MB rss={:.0f}MB total={:.1f}MB {}",
                         std::chrono::duration<double>{end - start}.count(), static_cast<double>(bytes - last_bytes) / 1e6,
                         workers - std::min(workers, idle.size()),
                         static_cast<double>(state.m_payload_budget->used()) / 1e6, memory,
-                        static_cast<double>(bytes - bytes_start) / 1e6);
+                        static_cast<double>(bytes - bytes_start) / 1e6, limiter_text(*state.m_session));
                 std::fflush(stdout);
                 last_bytes = bytes;
                 report += std::chrono::seconds{1};
@@ -220,11 +239,21 @@ int main(int argc, char** argv)
 
         const auto host = options.text("host", "https://127.0.0.1:8443");
         const auto source = std::filesystem::absolute(lgo::utf8_path(options.text("src", "src")));
-        google_account_t::set_token_endpoint_for_test(host + "/token");
-        google_easy_t::set_api_host_for_test(host);
+        const auto live = lgo::utf8_path(options.text("live", ""));
+        if (live.empty())
+        {
+            google_account_t::set_token_endpoint_for_test(host + "/token");
+            google_easy_t::set_api_host_for_test(host);
+        }
+        else
+        {
+            // One line per refused or failed request: status, reason, account digest.
+            http_error_log_codes_set({400, 401, 403, 404, 408, 409, 413, 429, 500, 502, 503, 504});
+            lgo::init_logfile("http.log");
+        }
         google_batch_t::gzip_enabled_set(options.number("gzip", 1) != 0);
         // A client that starts again after a crash continues with what it finds.
-        if (!std::filesystem::exists("started"))
+        if (live.empty() && !std::filesystem::exists("started"))
         {
             post(host, "/__seed", nlohmann::json{{"root-id", {
                 {"name", nlohmann::json{{"name", "folder_root"}, {"parent", "null"}, {"parent_account", "null"},
@@ -233,15 +262,28 @@ int main(int argc, char** argv)
             std::ofstream{"started"};
         }
 
-        const auto pem = generate_rsa_pem();
-        const auto projects = options.count("projects", 5), total = options.count("accounts", 33);
+        std::vector<std::pair<std::string, std::string>> credentials;   // address, private key
+        if (live.empty())
+        {
+            const auto pem = generate_rsa_pem();
+            const auto projects = options.count("projects", 5), total = options.count("accounts", 33);
+            for (std::size_t i{}; i < total; ++i)
+                credentials.emplace_back(std::format("sa{:02}@bench-p{}.iam.gserviceaccount.com", i, i % projects), pem);
+        }
+        else
+            for (const auto& entry : storage_service_accounts(live))
+                // The registry names the files as seen from the installation.
+                credentials.emplace_back(entry.address, nlohmann::json::parse(storage_read(
+                    std::filesystem::absolute(live).parent_path() / lgo::utf8_path(entry.account_path)))
+                    .at("private_key").get<std::string>());
+        if (credentials.empty()) throw std::runtime_error{"No accounts."};
         std::atomic_bool close{};
         auto session = std::make_shared<storage_session_t>();
         std::vector<std::shared_ptr<blob_queue_t>> queues;
-        for (std::size_t i{}; i < total; ++i)
+        for (std::size_t i{}; i < credentials.size(); ++i)
         {
-            const auto email = std::format("sa{:02}@bench-p{}.iam.gserviceaccount.com", i, i % projects);
-            auto account = std::make_shared<google_account_t>(email, pem);
+            const auto& [email, key] = credentials[i];
+            auto account = std::make_shared<google_account_t>(email, key);
             auto queue = std::make_shared<blob_queue_t>(std::filesystem::path{"blob_queue"} / std::format("{:02}", i),
                                                         account.get(), &close);
             if (!i)
@@ -257,7 +299,24 @@ int main(int argc, char** argv)
         session->storage_id = "bench";
         session->root_path = "roots/bench";
         session->root = "root-id";
-        session->remember("root-id", session->address, "folder");
+        if (!live.empty())
+        {
+            if (std::filesystem::exists("root.json"))
+            {
+                const auto saved = nlohmann::json::parse(storage_read("root.json"));
+                session->root = saved.at("id");
+                session->root_account = saved.at("account");
+            }
+            else
+            {
+                google_easy_t request;
+                request.m_account_context = session->accounts.at(session->root_account);
+                session->root = folder_root_create(request);
+                storage_atomic_write("root.json", nlohmann::json{{"account", session->root_account},
+                                                                 {"id", session->root}}.dump());
+            }
+        }
+        session->remember(session->root, session->root_account, "folder");
 
         load_state_t state;
         state.m_session = session;
@@ -280,7 +339,7 @@ int main(int argc, char** argv)
         {
             if (state.m_task_list.empty())
                 begin_task(&state, session, std::filesystem::is_directory(source) ? "upload-folder" : "upload-file",
-                           lgo::path_utf8(source), "root-id");
+                           lgo::path_utf8(source), session->root);
             const auto sent = pump(state, std::shared_ptr{state.m_task_list.back()}, options, state.m_upload_raw_bytes);
             show("upload", sent);
             ok = sent.completed;
@@ -290,9 +349,9 @@ int main(int argc, char** argv)
         if (ok && options.number("download", 0) != 0)
         {
             google_easy_t request;
-            std::string root{"root-id"};
+            std::string root{session->root};
             const auto entries = list_folder_content(request, &root, session.get());
-            const auto id = entries.at(0).at("id").get<std::string>();
+            const auto id = entries.back().at("id").get<std::string>();
             const auto target = std::filesystem::absolute("downloaded");
             const bool folder = std::filesystem::is_directory(source);
             if (state.m_task_list.empty())
@@ -309,7 +368,7 @@ int main(int argc, char** argv)
                 ok = same;
             }
         }
-        std::println("SERVER {}", post(host, "/__stats", "{}"));
+        if (live.empty()) std::println("SERVER {}", post(host, "/__stats", "{}"));
         for (const auto* list : {&state.m_task_list, &state.m_finished_tasks})
             for (const auto& task : *list) state.m_upload_prefetch->cancel_owner(task->m_control);
         state.m_task_list.clear();
