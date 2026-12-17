@@ -13,7 +13,8 @@ import storage.state;
 //
 // Google runs the requests of one batch one after another, about half a second each,
 // so a batch of 100 keeps its slot busy for a minute, and sending one file after
-// another can never fill the line. The engine keeps a window of finished requests in
+// another can never fill the line. An account creates about 30 blobs per second, no
+// matter how many requests it has. The engine keeps a window of finished requests in
 // memory, spreads it over all accounts and sends it in many small batches at once:
 //
 //   planner (one per task)   reserves IDs, hundreds per durable record
@@ -37,7 +38,7 @@ namespace
     constexpr std::uint64_t chunk_span{content_span * 100};
     constexpr std::uint64_t page_chunks{100};
     // Larger batches only wait longer; smaller ones pay the fixed cost more often.
-    constexpr std::size_t batch_parts{10};
+    constexpr std::size_t batch_parts{account_contents};
     constexpr std::size_t window_bytes{128ULL * 1024 * 1024};
     constexpr std::size_t window_objects{9000};
     // One durable record per this much work.
@@ -120,7 +121,6 @@ namespace
         std::string path, id, address;  // source file; chunk blob and its account
         std::uint64_t file_size{};
         std::int64_t write_time{};      // of the source file when the task started
-        std::string data_address;       // account of all contents
         std::vector<std::string> ids;   // content blobs
         std::size_t left{};             // blobs that do not exist yet
         journal_retire_t retire;        // obsolete once the chunk is finished
@@ -138,6 +138,7 @@ namespace
     struct build_t
     {
         std::shared_ptr<chunk_work_t> chunk;
+        std::string address;  // of these contents
         std::vector<std::uint16_t> contents;
     };
     struct bin_t
@@ -163,6 +164,7 @@ struct upload_engine_state_t
     std::size_t next_run{};
     std::size_t bytes{}, objects{};  // planned but not created yet, without suspended runs
     std::map<std::string, std::size_t> outstanding;  // the same objects by account
+    std::map<std::string, std::uint64_t> assigned;   // contents each account has been given
     std::shared_ptr<request_lanes_t> lanes;
     std::vector<std::jthread> builders;
 
@@ -204,6 +206,7 @@ struct upload_run_t
     std::atomic_bool cancelled{}, planning{true};
 
     // GUI thread only.
+    flights_t<object_t> flights;
     std::vector<std::shared_ptr<entity_work_t>> dirty;
     journal_change_t change;
     bool unsaved{}, unshown{};
@@ -278,7 +281,7 @@ struct upload_run_t
     }
     // Objects that have been created, or never will be.
     auto settle_locked(const std::string& address, std::size_t count, std::size_t cost) -> void;
-    auto give_up_locked(const chunk_work_t& chunk, std::span<const std::uint16_t> contents) -> void;
+    auto give_up_locked(const build_t& job, std::size_t first) -> void;
     auto suspend_locked() -> void;
     auto resume_locked() -> void;
     auto stop_locked() -> void;
@@ -338,20 +341,21 @@ auto upload_run_t::data_account(std::size_t count, plan_t& plan) -> std::string
 {
     const auto& limiter = google_rate_limiter_t::instance();
     const std::string* best{};
-    std::pair<int, std::size_t> best_key;
+    std::tuple<int, std::size_t, std::uint64_t> best_key;
     std::lock_guard lock{engine->mutex};
     for (const auto& [address, unused] : session->accounts)
     {
         const auto health = limiter.health(account_project(address), address);
         if (health.quota_exhausted) continue;
-        const std::pair<int, std::size_t> key{health.auth_degraded ? 2 : health.in_cooldown ? 1 : 0,
-                                              engine->outstanding[address]};
+        const std::tuple key{health.auth_degraded ? 2 : health.in_cooldown ? 1 : 0,
+                             engine->outstanding[address], engine->assigned[address]};
         if (best && key >= best_key) continue;
         best = &address;
         best_key = key;
     }
     if (!best) throw std::runtime_error{"所有服務帳戶均已達配額上限，請稍後重試或新增服務帳戶"};
     claim_locked(*best, count);
+    engine->assigned[*best] += count;
     plan.claimed[*best] += count;
     return *best;
 }
@@ -532,6 +536,7 @@ auto upload_run_t::plan_chunk(cursor_t& at, upload_file_t& file, plan_t& plan) -
     chunk->retire.fields.push_back(field);
 
     bool uploaded{};
+    json owners = address;
     if (legacy && at.chunk < file.m_chunk_arr.size() && !file.m_chunk_arr[at.chunk].m_content_id.empty())
     {
         chunk->ids = file.m_chunk_arr[at.chunk].m_content_id;
@@ -542,28 +547,44 @@ auto upload_run_t::plan_chunk(cursor_t& at, upload_file_t& file, plan_t& plan) -
     {
         if (chunk->ids.size() != count)
             throw std::runtime_error{"Upload source changed since the saved task: " + file.m_path_local};
-        chunk->data_address = saved_owner(field, chunk->ids, address);
+        if (auto saved = journal->field(field)) owners = std::move(*saved);
+        else owners = saved_owner(field, chunk->ids, address);
     }
     else
     {
-        // A small file stays with one account, so that its blobs can share a batch.
-        chunk->data_address = file.m_size <= batch_parts * content_span ? address : data_account(count, plan);
-        chunk->ids = reserve(chunk->data_address, count);
+        // A small file stays with one account, so that its blobs can share a batch. The
+        // chunks of others are divided up: one account would need seconds for a whole one.
+        if (file.m_size <= account_contents * content_span) chunk->ids = reserve(address, count);
+        else
+        {
+            owners = json::array();
+            for (std::size_t first{}; first < count; first += account_contents)
+            {
+                const auto part = std::min(account_contents, count - first);
+                const auto owner = data_account(part, plan);
+                chunk->ids.append_range(reserve(owner, part));
+                owners.push_back(owner);
+            }
+            plan.change.fields.emplace_back(field, owners);
+        }
         plan.change.allocations.emplace_back(key, chunk->ids);
-        if (chunk->data_address != address) plan.change.fields.emplace_back(field, chunk->data_address);
     }
     if (legacy)
         for (auto* list : {&chunk->retire.create_intents, &chunk->retire.confirmed_blobs, &chunk->retire.routing})
             list->append_range(chunk->ids);
     chunk->left = 1 + (uploaded ? 0 : count);
-    const json name{{"parent", at.file->id}, {"parent_account", address}, {"account", chunk->data_address}};
+    const json name{{"parent", at.file->id}, {"parent_account", address}, {"account", owners}};
     add_object(chunk->address, {.chunk = chunk}, chunk->id, name.dump(), json(chunk->ids).dump(), plan);
     if (uploaded) return;
-    build_t job{.chunk = chunk, .contents = std::vector<std::uint16_t>(count)};
-    std::ranges::iota(job.contents, std::uint16_t{});
+    for (std::size_t first{}; first < count; first += account_contents)
+    {
+        build_t job{.chunk = chunk, .address = content_owner(owners, first),
+                    .contents = std::vector<std::uint16_t>(std::min(account_contents, count - first))};
+        std::ranges::iota(job.contents, static_cast<std::uint16_t>(first));
+        plan.builds.push_back(std::move(job));
+    }
     plan.count += count;
     plan.bytes += chunk_cost(chunk->size);
-    plan.builds.push_back(std::move(job));
 }
 
 // One folder, or one chunk of a file together with the page it starts.
@@ -647,7 +668,7 @@ auto upload_run_t::commit(plan_t& plan) -> void
         }
         for (auto& job : plan.builds)
         {
-            const auto& address = job.chunk->data_address;
+            const auto address = job.address;
             const auto count = job.contents.size();
             auto& claimed = plan.claimed[address];
             const auto covered = std::min(claimed, count);
@@ -754,15 +775,16 @@ auto upload_run_t::settle_locked(const std::string& address, std::size_t count, 
     engine->room.notify_all();
 }
 
-auto upload_run_t::give_up_locked(const chunk_work_t& chunk, std::span<const std::uint16_t> contents) -> void
+auto upload_run_t::give_up_locked(const build_t& job, std::size_t first) -> void
 {
+    const auto contents = std::span{job.contents}.subspan(first);
     std::size_t cost{};
     for (const std::uint64_t index : contents)
-        cost += content_cost(std::min(content_span, chunk.size - index * content_span));
-    bins[chunk.data_address].building -= contents.size();
+        cost += content_cost(std::min(content_span, job.chunk->size - index * content_span));
+    bins[job.address].building -= contents.size();
     building -= contents.size();
     undispatched -= std::min<std::uint64_t>(undispatched, contents.size());
-    settle_locked(chunk.data_address, contents.size(), cost);
+    settle_locked(job.address, contents.size(), cost);
 }
 
 auto upload_run_t::build(build_t& job) -> void
@@ -782,7 +804,7 @@ auto upload_run_t::build(build_t& job) -> void
         {
             // Whoever takes the remaining jobs of this file will find that it has failed.
             if (problem && !chunk.file->failed.exchange(true)) problems.push_back(std::move(*problem));
-            give_up_locked(chunk, std::span{job.contents}.subspan(next - done.size()));
+            give_up_locked(job, next - done.size());
             return false;
         }
         if (suspended || !failure.empty())
@@ -793,7 +815,7 @@ auto upload_run_t::build(build_t& job) -> void
             if (!failure.empty() && error.empty()) error = std::move(failure);
             return false;
         }
-        auto& bin = bins[chunk.data_address];
+        auto& bin = bins[job.address];
         bin.building -= done.size();
         building -= done.size();
         if (!building) engine->room.notify_all();
@@ -805,7 +827,7 @@ auto upload_run_t::build(build_t& job) -> void
     try
     {
         if (chunk.file->failed) { deliver(); return; }
-        const bool appdata = account(chunk.data_address)->appdata();
+        const bool appdata = account(job.address)->appdata();
         const source_file_t source{lgo::utf8_path(chunk.path)};
         // A file that changes while it is read would become a mixture of two versions.
         const auto verify = [&]
@@ -886,21 +908,21 @@ auto upload_run_t::suspend_locked() -> void
     engine->bytes -= std::min(engine->bytes, bytes);
     engine->objects -= std::min(engine->objects, objects);
     // Encoded content can be rebuilt from the file at any time; do not keep it.
-    std::map<std::shared_ptr<chunk_work_t>, std::vector<std::uint16_t>> dropped;
+    std::map<std::pair<std::shared_ptr<chunk_work_t>, std::string>, std::vector<std::uint16_t>> dropped;
     for (auto& [address, bin] : bins)
     {
         std::deque<object_t> kept;
         for (auto& object : bin.ready)
         {
             if (!object.raw) { kept.push_back(std::move(object)); continue; }
-            dropped[object.chunk].push_back(static_cast<std::uint16_t>(object.index));
+            dropped[{object.chunk, address}].push_back(static_cast<std::uint16_t>(object.index));
             ++bin.building;
             ++building;
             --ready;
         }
         bin.ready = std::move(kept);
     }
-    for (auto& [chunk, contents] : dropped) builds.push_front({chunk, std::move(contents)});
+    for (auto& [owner, contents] : dropped) builds.push_front({owner.first, owner.second, std::move(contents)});
     engine->room.notify_all();
 }
 
@@ -1110,13 +1132,12 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
     run->poll();
 
     std::vector<std::shared_ptr<entity_work_t>> complete_already;
-    std::vector<object_t> objects;
-    std::string address, failure;
+    std::shared_ptr<flights_t<object_t>::flight_t> flight;
+    std::string failure;
     bool incomplete{};
     std::shared_ptr<request_lanes_t::lane_t> lane;
     const auto limit = state.m_settings.batch_request
         ? std::clamp<std::size_t>(state.m_settings.batch_size, 1, batch_parts) : std::size_t{1};
-    bool alone{!state.m_settings.batch_request};
     {
         auto& engine = *m_state;
         std::lock_guard lock{engine.mutex};
@@ -1127,19 +1148,21 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
         }
         else
         {
+            if (run->suspended) run->flights.restart();
             run->resume_locked();
             complete_already.swap(run->complete_already);
         }
         incomplete = !run->planning && !run->objects && !(run->problems.empty() && task.m_problems.empty());
         if (run->ready && failure.empty() && curl_easy_t::read_t::unsent() < line_bytes)
         {
-            // Full batches while requests outnumber the free slots, smaller ones when
-            // they do not: the last requests then finish sooner.
+            // Full batches while there is enough for all slots, then smaller and smaller
+            // ones. A batch takes as long as its parts together, so the end of a task
+            // would otherwise wait for the last ones that are full.
             const auto waiting = std::max<std::uint64_t>(run->undispatched, run->ready);
             const auto target = static_cast<std::size_t>(
-                std::clamp<std::uint64_t>(divide_up(waiting, engine.lanes->idle()), 1, limit));
-            alone = alone || target == 1;
+                std::clamp<std::uint64_t>(divide_up(waiting, engine.lanes->slots()), 1, limit));
             std::tuple<bool, std::size_t, std::size_t> best_key;
+            const std::string* address{};
             bin_t* best{};
             for (auto& [candidate, bin] : run->bins)
             {
@@ -1153,19 +1176,21 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
                 if (best && key >= best_key) continue;
                 best = &bin;
                 best_key = key;
-                address = candidate;
+                address = &candidate;
             }
             if (best)
             {
                 const auto count = std::min(target, best->ready.size());
                 const auto end = best->ready.begin() + static_cast<std::ptrdiff_t>(count);
-                objects.assign(std::make_move_iterator(best->ready.begin()), std::make_move_iterator(end));
+                flight = run->flights.add(*address, {std::make_move_iterator(best->ready.begin()), std::make_move_iterator(end)});
                 best->ready.erase(best->ready.begin(), end);
                 run->ready -= count;
                 run->undispatched -= std::min<std::uint64_t>(run->undispatched, count);
-                lane = engine.lanes->take(address);
             }
         }
+        else if (failure.empty() && !run->ready && !run->building && !run->planning)
+            flight = run->flights.overdue(*engine.lanes);
+        if (flight) lane = engine.lanes->take(flight->address);
     }
     if (!failure.empty())
     {
@@ -1181,15 +1206,16 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
         if (task.m_end_progress != task.m_entity_arr.end()) upload_complete(task.m_end_progress->get());
     }
     if (incomplete) run->report();
-    if (objects.empty()) return false;
+    if (!flight) return false;
 
-    easy.m_account_context = run->account(address);
+    easy.m_account_context = run->account(flight->address);
     // Saved responses are not needed: IDs are durable, and creating a blob with a
     // known ID can be repeated.
     easy.m_journal.reset();
     google_batch_t batch{std::move(easy)};
-    for (const auto& object : objects) batch.part_add(object.part);
-    if (alone) batch.method_single();
+    batch.set_external_cancel(&flight->done);
+    for (const auto& object : flight->objects) batch.part_add(object.part);
+    if (flight->objects.size() == 1) batch.method_single();
     else
     {
         batch.path_set("/drive/v3");
@@ -1198,11 +1224,10 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
     auto* key{batch.interface_get()};
     state.m_end_leases.emplace(key, load_state_t::end_lease_t{
         {}, run->control, 0, [lane] { lane->hold(false); }, [lane] { lane->hold(true); return true; }});
-    state.m_end.emplace(key, [run, lane, address, objects = std::make_shared<std::vector<object_t>>(std::move(objects))]
-        (std::unique_ptr<curl_easy_t>&)
+    state.m_end.emplace(key, [run, lane, flight](std::unique_ptr<curl_easy_t>&)
         {
             lane->hold(false);
-            run->complete(*objects, address);
+            if (run->flights.finish(flight)) run->complete(flight->objects, flight->address);
         });
     multi.add(std::move(batch));
     return true;

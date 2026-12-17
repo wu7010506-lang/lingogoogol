@@ -33,7 +33,8 @@ import storage.google;
 //{
 //  "parent": the file main blob id this chunk belongs to (str),
 //  "parent_account": owner of parent file main blob,
-//  "account": one owner for all content IDs in this chunk
+//  "account": one owner for all content IDs in this chunk (str),
+//             or one for every ten of them ([str])
 //}
 
 //Structure of a chunk blob's description:
@@ -45,10 +46,11 @@ import storage.google;
 //{
 //  "parent": the chunk blob id this content belongs to (str),
 //  "parent_account": owner of parent chunk,
-//  "c": "zstd" (absent = raw), "r": uncompressed byte length
+//  "c": "zstd" (absent = raw), "r": uncompressed byte length,
+//  "e": "62" (absent = the text is Base64URL), "t": end of the text if it exceeds the description
 //}
 
-//A file content blob's description contains Base64URL of a fixed raw slice, optionally compressed.
+//A file content blob's description contains the text of a fixed raw slice, optionally compressed.
 
 //Structure of a folder blob's name:
 //{
@@ -80,6 +82,8 @@ export
 
     constexpr std::size_t transfer_slot_count{64};
     constexpr std::uint64_t download_prefetch_window{4};
+    // So many consecutive contents of a chunk have the same owner, and share a request.
+    constexpr std::size_t account_contents{ 10 };
     constexpr std::uint64_t drive_write_quota_units{ 50 };
     constexpr std::uint64_t drive_read_quota_units{ 5 };
 
@@ -100,6 +104,9 @@ export
     struct download_file_t;
     struct download_chunk_t;
     struct directory_task_t;
+
+    // `account` is the field in the name of the chunk.
+    auto content_owner(const nlohmann::json& account, std::size_t index) -> std::string;
 
     // Sorted, disjoint, half-open index ranges. Work finishes almost in order, so
     // a few of them describe any number of finished pieces.
@@ -141,6 +148,61 @@ export
         // Requests of this account, or nothing while it must not start another one.
         auto used(const std::string& account) const -> std::optional<std::size_t>;
         auto take(std::string account) -> std::shared_ptr<lane_t>;
+    };
+
+    // The requests of one task that Google has not answered yet.
+    //
+    // Now and then it leaves a single one unanswered for 10 seconds and longer, while it
+    // answers others of the same account at once. Nobody notices as long as there is more
+    // to do, but the end of a task would have to wait. The request is therefore sent again,
+    // and whichever answer arrives first counts: writing the same blob twice does no harm.
+    template <typename object_t>
+    class flights_t
+    {
+        using clock_type = std::chrono::steady_clock;
+      public:
+        struct flight_t
+        {
+            std::string address;  // account
+            std::vector<object_t> objects;
+            clock_type::time_point begin{clock_type::now()}, since{begin};
+            std::atomic_bool done{};  // also cancels the request that was slower
+        };
+      private:
+        std::vector<std::shared_ptr<flight_t>> m_flights;
+        double m_typical{1};  // seconds until there is an answer
+      public:
+        auto add(std::string address, std::vector<object_t> objects) -> std::shared_ptr<flight_t>
+        {
+            m_flights.push_back(std::make_shared<flight_t>(std::move(address), std::move(objects)));
+            return m_flights.back();
+        }
+        // Returns whether this is the first answer.
+        auto finish(const std::shared_ptr<flight_t>& flight) -> bool
+        {
+            if (flight->done.exchange(true)) return false;
+            std::erase(m_flights, flight);
+            m_typical += (std::chrono::duration<double>{clock_type::now() - flight->begin}.count() - m_typical) / 16;
+            return true;
+        }
+        // One that takes much longer than the others, for an account that may start a request.
+        auto overdue(const request_lanes_t& lanes) -> std::shared_ptr<flight_t>
+        {
+            const auto now = clock_type::now();
+            const std::chrono::duration<double> limit{0.5 + 1.5 * m_typical};
+            for (const auto& flight : m_flights)
+                if (now - flight->since > limit && lanes.used(flight->address))
+                {
+                    flight->since = now;
+                    return flight;
+                }
+            return nullptr;
+        }
+        // After a pause all of them have been sent again.
+        auto restart() -> void
+        {
+            for (const auto& flight : m_flights) flight->since = clock_type::now();
+        }
     };
 
     class payload_budget_t : public std::enable_shared_from_this<payload_budget_t>

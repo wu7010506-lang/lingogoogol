@@ -34,6 +34,11 @@ auto storage_session_t::bind(curl_easy_t& request, const std::string& id) const 
     if (account==accounts.end()) throw std::runtime_error{"此 blob 的服務帳戶未關聯到空間"};
     request.m_account_context=account->second;
 }
+auto content_owner(const nlohmann::json& account, std::size_t index) -> std::string
+{
+    return (account.is_array() ? account.at(index / account_contents) : account).get<std::string>();
+}
+
 auto storage_session_t::observe(const std::string& id, const nlohmann::json& name,
                                 const nlohmann::json& content) -> void
 {
@@ -41,9 +46,9 @@ auto storage_session_t::observe(const std::string& id, const nlohmann::json& nam
     remember(name.at("parent"),name.at("parent_account"),type == "data" ? "chunk" : type == "chunk" ? "file" : "folder");
     if (name.contains("next")) remember(name.at("next"),name.at("next_account"),type);
     if (!content.is_array()) return;
-    for (const auto& child : content)
-        if (type == "folder") remember(child.at("id"),child.at("account"),child.at("type"));
-        else remember(child.get<std::string>(),name.at("account"),type == "file" ? "chunk" : "data");
+    for (std::size_t i{}; i < content.size(); ++i)
+        if (const auto& child = content[i]; type == "folder") remember(child.at("id"),child.at("account"),child.at("type"));
+        else remember(child.get<std::string>(),content_owner(name.at("account"),i),type == "file" ? "chunk" : "data");
 }
 auto storage_session_t::choose(std::uint64_t units, const google_rate_limiter_t* limiter) -> std::string
 {

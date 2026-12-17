@@ -60,6 +60,9 @@ namespace
         std::set<std::string> seen;              // IDs that were read
         std::atomic_size_t reads{}, creates{}, conflicts{}, updates{};
         std::atomic_int delay_ms{};              // of every request
+        std::atomic_int stuck{}, stuck_later{};  // so many get no answer, before or after they take effect
+        std::atomic_int stuck_total{};
+        std::atomic_bool closing{};
         std::atomic_uint64_t next_id{1};
 
         SOCKET listener{INVALID_SOCKET};
@@ -94,6 +97,7 @@ namespace
         }
         ~drive_t()
         {
+            closing = true;
             closesocket(listener);
             acceptor.join();
             for (const auto client : connections) shutdown(client, SD_BOTH);
@@ -134,6 +138,14 @@ namespace
 
                 const auto first = head.find(' '), second = head.find(' ', first + 1);
                 const auto method = head.substr(0, first), target = head.substr(first + 1, second - first - 1);
+                const auto stick = [&](std::atomic_int& left)
+                {
+                    if (!target.contains("/drive/v3") || target.contains("generateIds") || left.fetch_sub(1) <= 0) return false;
+                    ++stuck_total;
+                    while (!closing) std::this_thread::sleep_for(5ms);
+                    return true;
+                };
+                if (stuck > 0 && stick(stuck)) return;
                 auto account = header("\r\nAuthorization: Bearer ");
                 std::string type{"application/json"}, answer;
                 int status{200};
@@ -144,6 +156,7 @@ namespace
                     answer = batch(header("\r\nContent-Type: "), body, account);
                 }
                 else std::tie(status, answer) = request(method, target, body, account);
+                if (stuck_later > 0 && stick(stuck_later)) return;
                 const auto wire = std::format("HTTP/1.1 {} Status\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
                                               status, type, answer.size(), answer);
                 for (std::size_t sent{}; sent < wire.size();)
@@ -261,15 +274,18 @@ namespace
             auto chunks = json::array();
             for (std::size_t from{}; from < data.size(); from += 100 * span)
             {
-                const auto owner = next_account();
-                auto contents = json::array();
+                // Every other chunk has one owner, as all had before.
+                const bool divided = chunks.size() % 2 == 0;
+                auto owners = json::array({next_account()}), contents = json::array();
                 for (auto at = from; at < std::min(data.size(), from + 100 * span); at += span)
                 {
+                    if (divided && !contents.empty() && contents.size() % account_contents == 0) owners.push_back(next_account());
                     json blob_name{{"parent", "x"}, {"parent_account", "x"}};
                     const auto text = content_blob_encode(data.substr(at, span), true, blob_name);
-                    contents.push_back(add(owner, blob_name, text));
+                    contents.push_back(add(owners.back(), blob_name, text));
                 }
-                chunks.push_back(add(chunk_owner, {{"parent", "x"}, {"parent_account", "x"}, {"account", owner}}, contents));
+                chunks.push_back(add(chunk_owner, {{"parent", "x"}, {"parent_account", "x"},
+                                                   {"account", divided ? owners : owners.front()}}, contents));
             }
             const auto id = add(file_owner, {{"name", name}, {"size", data.size()}, {"parent", "x"}, {"next", "null"},
                 {"parent_account", "x"}, {"next_account", "null"}, {"account", chunk_owner}}, chunks);
@@ -631,6 +647,55 @@ namespace
         std::println("PASS: a full disk is noticed before the download");
     }
 
+    // Google does not answer some requests. The task must not wait for them.
+    auto test_stuck() -> void
+    {
+        directory_t directory{"stuck"};
+        drive_t drive;
+        client_t client{drive, 64};
+        std::map<std::string, std::string> files;
+        for (unsigned i{}; i < 12; ++i) files[std::format("file{}.bin", i)] = bytes(i % 4 * 150000 + 3000, 700 + i);
+        for (const auto& [name, data] : files) write(directory.path / "source" / name, data);
+        const auto contents = [&]
+        {
+            std::size_t result{};
+            for (const auto& [name, data] : files) result += (data.size() + span - 1) / span;
+            return result;
+        }();
+        for (auto* left : {&drive.stuck, &drive.stuck_later})
+        {
+            const auto creates = drive.creates.load(), conflicts = drive.conflicts.load();
+            *left = 5;
+            const auto upload = client.upload(directory.path / "source");
+            const auto begin = clock_type::now();
+            client.until([&] { return upload->m_result != task_result_t::active || upload->m_control->paused.load(); }, "upload", 20s);
+            check(upload->m_result == task_result_t::completed, "The upload stopped: " + upload->m_control->reason());
+            check(clock_type::now() - begin < 15s && *left <= 0, "The upload waited for the requests.");
+            // Every blob exists once: contents, chunks, pages and the folder.
+            check(drive.creates - creates == contents + 2 * files.size() + 1, "A blob is missing or superfluous.");
+            check(left == &drive.stuck || drive.conflicts > conflicts, "The repeated requests did not meet existing blobs.");
+            upload->m_dismissed = true;
+            client.until([&] { return client.state->m_finished_tasks.empty(); }, "requests that were given up");
+        }
+        const auto entry = [&]
+        {
+            std::lock_guard lock{drive.mutex};
+            return json::parse(drive.blobs.at("root").description).at(0);
+        }();
+        const auto download = client.download(entry, directory.path / "target");
+        client.until([&]
+        {
+            std::lock_guard lock{drive.mutex};
+            return drive.seen.contains(entry.at("id").get<std::string>());
+        }, "the folder");
+        drive.stuck = 5;
+        client.until([&] { return download->m_result != task_result_t::active || download->m_control->paused.load(); }, "download", 20s);
+        check(download->m_result == task_result_t::completed, "The download stopped: " + download->m_control->reason());
+        for (const auto& [name, data] : files) check(read(directory.path / "target" / name) == data, "Different content: " + name);
+        check(drive.stuck_total == 15, "The mock server did not withhold the answers.");
+        std::println("PASS: requests that Google does not answer are sent again, and nothing is written twice");
+    }
+
     auto test_pause_cancel() -> void
     {
         directory_t directory{"pause"};
@@ -895,7 +960,7 @@ int main(int argc, char** argv)
         curl_global_init(CURL_GLOBAL_DEFAULT);
         const std::map<std::string, void (*)()> tests{
             {"names", test_names}, {"missing", test_missing}, {"refused", test_refused}, {"space", test_space},
-            {"pause", test_pause_cancel}, {"restart", test_restart}, {"problems", test_upload_problems},
+            {"stuck", test_stuck}, {"pause", test_pause_cancel}, {"restart", test_restart}, {"problems", test_upload_problems},
             {"changed", [] { test_upload_changed(false); }}, {"older", [] { test_upload_changed(true); }},
             {"foreign", test_foreign}};
         for (const auto& [name, run] : tests)

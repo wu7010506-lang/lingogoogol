@@ -429,6 +429,7 @@ struct download_run_t : std::enable_shared_from_this<download_run_t>
     std::atomic_uint64_t received{};
 
     // GUI thread only.
+    flights_t<object_t> flights;
     bool ended{};  // another attempt starts from the beginning
     std::uint64_t saved_bytes{};
     clock_type::time_point next_checkpoint{}, next_show{};
@@ -792,7 +793,7 @@ auto download_run_t::read_chunk(object_t& at, const json& name, const json& ids,
 {
     const auto count = divide_up(at.file->chunk_size(at.index), content_span);
     if (ids.size() != count) throw std::runtime_error{"區塊索引與大小不符"};
-    const auto owner = name.value("account", at.account);
+    const auto owners = name.value("account", json(at.account));
     auto chunk = std::make_shared<chunk_t>();
     chunk->file = at.file;
     chunk->index = at.index;
@@ -800,7 +801,7 @@ auto download_run_t::read_chunk(object_t& at, const json& name, const json& ids,
     found.reserve(ids.size());
     for (std::size_t i{}; i < ids.size(); ++i)
         found.push_back({.kind = kind_t::content, .weight = 1, .index = i, .id = ids[i].get<std::string>(),
-                         .account = owner, .chunk = chunk});
+                         .account = content_owner(owners, i), .chunk = chunk});
     std::lock_guard lock{engine->mutex};
     std::erase_if(found, [&](const object_t& object)
         { return ranges_contain(at.file->done, at.index * chunk_contents + object.index); });
@@ -1373,19 +1374,20 @@ auto download_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, c
     run->poll();
     if (task.m_result != task_result_t::active || task.m_control->paused) return false;
 
-    std::vector<object_t> objects;
-    std::string address;
+    std::shared_ptr<flights_t<object_t>::flight_t> flight;
     std::shared_ptr<request_lanes_t::lane_t> lane;
     const auto limit = state.m_settings.batch_request
         ? std::clamp<std::size_t>(state.m_settings.batch_size, 1, batch_parts) : std::size_t{1};
     {
         auto& engine = *m_state;
         std::lock_guard lock{engine.mutex};
+        if (run->suspended) run->flights.restart();
         run->resume_locked();
         run->plan_locked();
         auto take = [&](std::deque<object_t> bin_t::* kind, std::size_t& ready, std::size_t target)
         {
             std::pair<std::size_t, std::size_t> best_key;
+            const std::string* address{};
             std::deque<object_t>* best{};
             for (auto& [candidate, bin] : run->bins)
             {
@@ -1407,15 +1409,14 @@ auto download_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, c
                 if (best && key >= best_key) continue;
                 best = &waiting;
                 best_key = key;
-                address = candidate;
+                address = &candidate;
             }
             if (!best) return;
             const auto count = std::min(target, best->size());
             const auto end = best->begin() + static_cast<std::ptrdiff_t>(count);
-            objects.assign(std::make_move_iterator(best->begin()), std::make_move_iterator(end));
+            flight = run->flights.add(*address, {std::make_move_iterator(best->begin()), std::make_move_iterator(end)});
             best->erase(best->begin(), end);
             ready -= count;
-            lane = engine.lanes->take(address);
         };
         if (run->ready_names)
         {
@@ -1423,25 +1424,28 @@ auto download_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, c
             const auto share = divide_up(run->ready_names, engine.lanes->idle());
             take(&bin_t::names, run->ready_names, std::clamp<std::size_t>(share, 1, limit));
         }
-        if (objects.empty() && run->ready_contents && run->flight < window_flight && engine.waiting < window_answers)
+        if (!flight && run->ready_contents && run->flight < window_flight && engine.waiting < window_answers)
         {
             take(&bin_t::contents, run->ready_contents, std::min(engine.pace.parts, limit));
-            run->flight += objects.size();
+            if (flight) run->flight += flight->objects.size();
         }
+        if (!flight && !run->ready_names && !run->ready_contents) flight = run->flights.overdue(*engine.lanes);
+        if (flight) lane = engine.lanes->take(flight->address);
     }
-    if (objects.empty()) return false;
+    if (!flight) return false;
 
-    easy.m_account_context = run->session->accounts.at(address);
+    easy.m_account_context = run->session->accounts.at(flight->address);
     // Saved answers are not needed: what they contained is on the disk, and the rest can
     // be requested again.
     easy.m_journal.reset();
     google_batch_t batch{std::move(easy)};
-    for (std::size_t i{}; i < objects.size(); ++i)
+    batch.set_external_cancel(&flight->done);
+    for (std::size_t i{}; i < flight->objects.size(); ++i)
     {
-        blob_get(batch, objects[i].id, "id,name,description");
+        blob_get(batch, flight->objects[i].id, "id,name,description");
         batch.response_allow_missing(i);
     }
-    if (objects.size() == 1) batch.method_single();
+    if (flight->objects.size() == 1) batch.method_single();
     else
     {
         batch.path_set("/drive/v3");
@@ -1450,11 +1454,10 @@ auto download_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, c
     auto* key{batch.interface_get()};
     state.m_end_leases.emplace(key, load_state_t::end_lease_t{
         {}, run->control, 0, [lane] { lane->hold(false); }, [lane] { lane->hold(true); return true; }});
-    state.m_end.emplace(key, [run, lane, objects = std::make_shared<std::vector<object_t>>(std::move(objects))]
-        (std::unique_ptr<curl_easy_t>& finished)
+    state.m_end.emplace(key, [run, lane, flight](std::unique_ptr<curl_easy_t>& finished)
         {
             lane->hold(false);
-            run->receive(dynamic_cast<google_batch_t&>(*finished), *objects);
+            if (run->flights.finish(flight)) run->receive(dynamic_cast<google_batch_t&>(*finished), flight->objects);
         });
     multi.add(std::move(batch));
     return true;
