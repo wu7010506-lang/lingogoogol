@@ -312,13 +312,28 @@ auto blob_queue_t::stop() -> void
     if (m_worker) m_worker->stop();
     if (m_thread.joinable())
         m_thread.join();
+    reserve_return();
+}
+
+auto blob_queue_t::reserve_return() noexcept -> void
+{
+    try
+    {
+        std::unique_lock lock{m_mutex};
+        if (m_mode != blob_queue_mode_t::generated || m_reserve_returned) return;
+        m_reserve_returned = true;
+        if (m_id.empty()) return;
+        std::error_code ec;
+        // A removed space deletes this file; do not bring it back.
+        if (!std::filesystem::exists(m_path, ec)) return;
+        storage_atomic_write(m_path, nlohmann::json(m_id).dump());
+    }
+    catch (...) {} // Only unused IDs are lost.
 }
 
 blob_queue_t::~blob_queue_t()
 {
     stop();
-    // Every mutation is already durable. Writing again here could overwrite a
-    // replacement queue created for the same account after a completed clear.
     return;
 }
 
@@ -467,7 +482,13 @@ auto blob_queue_t::recover_locked() -> void
     // Existing queues can contain whitespace. Canonicalize once at load;
     // subsequent edits serialize only the IDs being appended or removed.
     const auto canonical=nlohmann::json(ids).dump();
-    if (content!=canonical) write_tail_locked(0,canonical);
+    if (m_mode == blob_queue_mode_t::generated)
+    {
+        // The edit journal describes the full file; drop it before emptying that.
+        std::filesystem::remove(journal);
+        if (!ids.empty()) storage_atomic_write(m_path,"[]");
+    }
+    else if (content!=canonical) write_tail_locked(0,canonical);
     m_id=ids;
     m_id_counts.clear();
     for (const auto& id : m_id) ++m_id_counts[id];
@@ -489,9 +510,12 @@ auto blob_queue_t::append_locked(const std::vector<std::string>& ids) -> void
 {
     if (m_needs_recovery) recover_locked();
     if (ids.empty()) return;
-    auto tail=nlohmann::json(ids).dump().substr(1);
-    if (!m_id.empty()) tail.insert(tail.begin(),',');
-    write_tail_locked(m_file_size-1,tail);
+    if (m_mode == blob_queue_mode_t::legacy)
+    {
+        auto tail=nlohmann::json(ids).dump().substr(1);
+        if (!m_id.empty()) tail.insert(tail.begin(),',');
+        write_tail_locked(m_file_size-1,tail);
+    }
     for (const auto& id : ids) ++m_id_counts[id];
     m_id.insert(m_id.end(),ids.begin(),ids.end());
 }
@@ -508,7 +532,7 @@ auto blob_queue_t::trim_locked(std::size_t count) -> void
         }
     }
     if (count==m_id.size()) size=2;
-    write_tail_locked(size-1,"]");
+    if (m_mode == blob_queue_mode_t::legacy) write_tail_locked(size-1,"]");
     m_id.erase(m_id.end()-count,m_id.end());
 }
 

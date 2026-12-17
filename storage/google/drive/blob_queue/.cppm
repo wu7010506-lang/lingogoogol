@@ -26,6 +26,11 @@ export {
         std::filesystem::path m_path{};
         std::uint64_t m_file_size{2};
         bool m_needs_recovery{};
+        // Generated IDs cost nothing to replace. This queue takes the whole saved
+        // reserve out of the file when it loads and puts back what is left when it
+        // stops, so handing out IDs needs no disk write and can never repeat one
+        // after a crash. Pre-created legacy blobs keep their durable bookkeeping.
+        bool m_reserve_returned{};
         google_account_t* m_account{};
         const std::atomic_bool* m_close{};
         blob_queue_mode_t m_mode{ blob_queue_mode_t::generated };
@@ -43,6 +48,7 @@ export {
         std::unique_ptr<curl_multi_worker_t> m_worker{std::make_unique<curl_multi_worker_t>()};
         std::shared_ptr<request_control_t> m_control{std::make_shared<request_control_t>()};
         auto recover_locked() -> void;
+        auto reserve_return() noexcept -> void;
         auto write_tail_locked(std::uint64_t offset, const std::string& tail) -> void;
         auto append_locked(const std::vector<std::string>& ids) -> void;
         auto trim_locked(std::size_t count) -> void;
