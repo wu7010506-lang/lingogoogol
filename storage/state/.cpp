@@ -2,6 +2,7 @@ module;
 #include <nlohmann/json.hpp>
 #include <winsock2.h>
 #include <windows.h>
+#include <openssl/evp.h>
 #include <openssl/sha.h>
 module storage.state;
 import std;
@@ -86,10 +87,26 @@ auto storage_flush_file(const std::filesystem::path& path) -> void
 }
 auto storage_read(const std::filesystem::path& path) -> std::string
 {
-    std::ifstream stream{path, std::ios::binary};
-    if (!stream)
+    const auto handle{CreateFileW(path.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    if (handle == INVALID_HANDLE_VALUE)
         throw std::runtime_error{"Cannot read: " + path.string()};
-    return {std::istreambuf_iterator<char>{stream}, std::istreambuf_iterator<char>{}};
+    struct close_t { HANDLE handle; ~close_t() { CloseHandle(handle); } } close{handle};
+    std::string out;
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(handle, &size) && size.QuadPart > 0 && size.QuadPart <= 64LL * 1024 * 1024)
+        out.reserve(static_cast<std::size_t>(size.QuadPart));
+    char buffer[65536];
+    while (true)
+    {
+        DWORD got{};
+        if (!ReadFile(handle, buffer, sizeof(buffer), &got, nullptr))
+            throw std::runtime_error{"Cannot read: " + path.string()};
+        if (got == 0) break;
+        out.append(buffer, got);
+    }
+    return out;
 }
 auto storage_rewrite_tail(const std::filesystem::path& path, std::uint64_t offset,
                           std::string_view tail) -> void
@@ -159,6 +176,101 @@ auto storage_digest(std::string_view content) -> std::string
     for (auto byte : digest)
         result += std::format("{:02x}", byte);
     return result;
+}
+
+storage_sha256_t::storage_sha256_t() : m_ctx{EVP_MD_CTX_new()}
+{
+    if (!m_ctx) throw std::runtime_error{"Cannot allocate SHA-256 context."};
+    reset();
+}
+storage_sha256_t::~storage_sha256_t()
+{
+    if (m_ctx) EVP_MD_CTX_free(static_cast<EVP_MD_CTX*>(m_ctx));
+}
+storage_sha256_t::storage_sha256_t(const storage_sha256_t& other) : m_ctx{EVP_MD_CTX_new()}
+{
+    if (!m_ctx) throw std::runtime_error{"Cannot allocate SHA-256 context."};
+    if (EVP_MD_CTX_copy_ex(static_cast<EVP_MD_CTX*>(m_ctx), static_cast<const EVP_MD_CTX*>(other.m_ctx)) != 1)
+    {
+        EVP_MD_CTX_free(static_cast<EVP_MD_CTX*>(m_ctx));
+        m_ctx = nullptr;
+        throw std::runtime_error{"Cannot copy SHA-256 context."};
+    }
+}
+storage_sha256_t::storage_sha256_t(storage_sha256_t&& other) noexcept
+: m_ctx{std::exchange(other.m_ctx, nullptr)} {}
+auto storage_sha256_t::operator=(const storage_sha256_t& other) -> storage_sha256_t&
+{
+    if (this == &other) return *this;
+    storage_sha256_t copy{other};
+    std::swap(m_ctx, copy.m_ctx);
+    return *this;
+}
+auto storage_sha256_t::operator=(storage_sha256_t&& other) noexcept -> storage_sha256_t&
+{
+    if (this == &other) return *this;
+    if (m_ctx) EVP_MD_CTX_free(static_cast<EVP_MD_CTX*>(m_ctx));
+    m_ctx = std::exchange(other.m_ctx, nullptr);
+    return *this;
+}
+auto storage_sha256_t::reset() -> void
+{
+    if (!m_ctx) m_ctx = EVP_MD_CTX_new();
+    if (!m_ctx || EVP_DigestInit_ex(static_cast<EVP_MD_CTX*>(m_ctx), EVP_sha256(), nullptr) != 1)
+        throw std::runtime_error{"Cannot initialize SHA-256 context."};
+}
+auto storage_sha256_t::update(std::string_view data) -> void
+{
+    if (data.empty()) return;
+    if (!m_ctx || EVP_DigestUpdate(static_cast<EVP_MD_CTX*>(m_ctx), data.data(), data.size()) != 1)
+        throw std::runtime_error{"Cannot update SHA-256 context."};
+}
+auto storage_sha256_t::update_file_prefix(const std::filesystem::path& path, std::uint64_t bytes) -> void
+{
+    if (bytes == 0) return;
+    const auto handle = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        throw std::runtime_error{"Cannot open file for SHA-256 check: " + path.string()};
+    struct close_t { HANDLE h; ~close_t() { CloseHandle(h); } } closer{handle};
+    std::vector<char> buf(65536);
+    std::uint64_t remaining = bytes;
+    while (remaining > 0)
+    {
+        const auto to_read = static_cast<DWORD>(std::min<std::uint64_t>(remaining, buf.size()));
+        DWORD got{};
+        if (!ReadFile(handle, buf.data(), to_read, &got, nullptr))
+            throw std::runtime_error{"Cannot read file for SHA-256 check: " + path.string()};
+        if (got == 0)
+            throw std::runtime_error{"File shorter than expected SHA-256 prefix: " + path.string()};
+        update(std::string_view{buf.data(), got});
+        remaining -= got;
+    }
+}
+auto storage_sha256_t::hex() const -> std::string
+{
+    if (!m_ctx) throw std::runtime_error{"Uninitialized SHA-256 context."};
+    EVP_MD_CTX* tmp = EVP_MD_CTX_new();
+    if (!tmp) throw std::runtime_error{"Cannot allocate SHA-256 snapshot."};
+    struct guard_t { EVP_MD_CTX* ctx; ~guard_t() { EVP_MD_CTX_free(ctx); } } guard{tmp};
+    if (EVP_MD_CTX_copy_ex(tmp, static_cast<const EVP_MD_CTX*>(m_ctx)) != 1)
+        throw std::runtime_error{"Cannot copy SHA-256 snapshot."};
+    unsigned char digest[EVP_MAX_MD_SIZE]{};
+    unsigned int digest_len{};
+    if (EVP_DigestFinal_ex(tmp, digest, &digest_len) != 1)
+        throw std::runtime_error{"Cannot finalize SHA-256 snapshot."};
+    std::string result;
+    result.reserve(digest_len * 2);
+    for (unsigned int i{}; i < digest_len; ++i)
+        result += std::format("{:02x}", digest[i]);
+    return result;
+}
+auto storage_file_prefix_sha256(const std::filesystem::path& path, std::uint64_t bytes) -> std::string
+{
+    storage_sha256_t hasher;
+    hasher.update_file_prefix(path, bytes);
+    return hasher.hex();
 }
 auto storage_settings_t::parse_http_log_codes(std::string_view text) -> std::set<long>
 {
@@ -269,10 +381,15 @@ auto request_control_t::reason() const -> std::string
 }
 
 task_journal_t::task_journal_t(std::filesystem::path path, nlohmann::json intent)
-    : m_path{std::move(path)}, m_data(std::move(intent))
+    : m_path{std::move(path)}, m_data(std::move(intent)), m_last_flush{std::chrono::steady_clock::now()}
 {
     m_initial_saved=std::filesystem::exists(m_path/"state");
     if (!m_initial_saved) return;
+    m_snapshot_seq = m_data.value<std::uint64_t>("last_seq", 0);
+    m_next_record = m_snapshot_seq;
+    if (m_data.contains("create_intents") && m_data.at("create_intents").is_object())
+        for (const auto& [id, unused] : m_data.at("create_intents").items())
+            m_restored_intents.insert(id);
     std::vector<std::filesystem::path> records;
     for (const auto& entry : std::filesystem::directory_iterator{m_path})
         if (entry.path().extension()==".record") records.push_back(entry.path());
@@ -282,7 +399,15 @@ task_journal_t::task_journal_t(std::filesystem::path path, nlohmann::json intent
         const auto stem=record.stem().string();
         std::uint64_t sequence{};
         const auto [end,error]=std::from_chars(stem.data(),stem.data()+stem.size(),sequence);
-        if (error!=std::errc{} || end!=stem.data()+stem.size() || sequence!=m_next_record)
+        if (error!=std::errc{} || end!=stem.data()+stem.size())
+            throw std::runtime_error{"Invalid task record sequence: "+record.string()};
+        if (sequence < m_snapshot_seq)
+        {
+            std::error_code ignore;
+            std::filesystem::remove(record, ignore);
+            continue;
+        }
+        if (sequence != m_next_record)
             throw std::runtime_error{"Invalid task record sequence: "+record.string()};
         const auto changes=nlohmann::json::parse(storage_read(record));
         if (changes.contains("fields"))
@@ -292,26 +417,284 @@ task_journal_t::task_journal_t(std::filesystem::path path, nlohmann::json intent
         if (changes.contains("routing"))
             for (const auto& [kind,entries] : changes.at("routing").items())
                 for (const auto& [id,value] : entries.items()) m_data["routing"][kind][id]=value;
+        if (changes.contains("confirmed_blobs") && changes.at("confirmed_blobs").is_object())
+            for (const auto& [id,value] : changes.at("confirmed_blobs").items())
+                m_data["confirmed_blobs"][id]=value;
+        if (changes.contains("create_intents") && changes.at("create_intents").is_object())
+            for (const auto& [id,value] : changes.at("create_intents").items())
+            {
+                m_data["create_intents"][id]=value;
+                m_restored_intents.insert(id);
+            }
+        if (changes.contains("retire") && changes.at("retire").is_object())
+        {
+            const auto& retire = changes.at("retire");
+            auto erase_from_obj = [](nlohmann::json& root, const char* section, const nlohmann::json& keys)
+            {
+                if (!keys.is_array() || !root.contains(section) || !root.at(section).is_object())
+                    return;
+                auto& obj = root.at(section);
+                for (const auto& k : keys)
+                    if (k.is_string()) obj.erase(k.get_ref<const std::string&>());
+            };
+            if (retire.contains("create_intents") && retire.at("create_intents").is_array())
+            {
+                erase_from_obj(m_data, "create_intents", retire.at("create_intents"));
+                for (const auto& k : retire.at("create_intents"))
+                    if (k.is_string()) m_restored_intents.erase(k.get_ref<const std::string&>());
+            }
+            if (retire.contains("confirmed_blobs"))
+                erase_from_obj(m_data, "confirmed_blobs", retire.at("confirmed_blobs"));
+            if (retire.contains("allocations"))
+                erase_from_obj(m_data, "allocations", retire.at("allocations"));
+            if (retire.contains("routing") && retire.at("routing").is_array() &&
+                m_data.contains("routing") && m_data.at("routing").is_object())
+            {
+                erase_from_obj(m_data.at("routing"), "owners", retire.at("routing"));
+                erase_from_obj(m_data.at("routing"), "kinds", retire.at("routing"));
+            }
+            if (retire.contains("fields") && retire.at("fields").is_array() && m_data.is_object())
+            {
+                for (const auto& k : retire.at("fields"))
+                    if (k.is_string()) m_data.erase(k.get_ref<const std::string&>());
+            }
+        }
         ++m_next_record;
+    }
+}
+task_journal_t::~task_journal_t()
+{
+    try { flush(); } catch (...) {}
+}
+auto task_journal_t::set_coalesce_policy(std::size_t max_events, std::chrono::milliseconds max_age) -> void
+{
+    std::lock_guard lock{m_mutex};
+    m_coalesce_limit = max_events;
+    m_coalesce_window = max_age;
+}
+auto task_journal_t::set_compaction_threshold(std::size_t record_count) -> void
+{
+    std::lock_guard lock{m_mutex};
+    m_compaction_threshold = record_count;
+    m_compaction_next_retry_seq = 0;
+    m_compaction_fail_streak = 0;
+}
+auto task_journal_t::has_pending_retire_locked() const -> bool
+{
+    return !m_pending_retire_intents.empty() || !m_pending_retire_confirmed.empty() ||
+           !m_pending_retire_allocations.empty() || !m_pending_retire_routing.empty() ||
+           !m_pending_retire_fields.empty();
+}
+auto task_journal_t::compact_locked() -> void
+{
+    const bool had_last_seq = m_data.contains("last_seq");
+    nlohmann::json prev_last_seq = had_last_seq ? m_data["last_seq"] : nlohmann::json{};
+    try
+    {
+        m_data["last_seq"] = m_next_record;
+        storage_atomic_write(m_path / "state", m_data.dump());
+        m_snapshot_seq = m_next_record;
+        m_compaction_fail_streak = 0;
+        m_compaction_next_retry_seq = 0;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator{m_path, ec})
+        {
+            if (entry.path().extension() != ".record") continue;
+            const auto stem = entry.path().stem().string();
+            std::uint64_t seq{};
+            const auto [end, err] = std::from_chars(stem.data(), stem.data() + stem.size(), seq);
+            if (err == std::errc{} && end == stem.data() + stem.size() && seq < m_snapshot_seq)
+                std::filesystem::remove(entry.path(), ec);
+        }
+    }
+    catch (const std::exception&)
+    {
+        if (had_last_seq) m_data["last_seq"] = std::move(prev_last_seq);
+        else m_data.erase("last_seq");
+        ++m_compaction_fail_streak;
+        const auto backoff = (std::min<std::uint64_t>)(
+            256, std::uint64_t{1} << (std::min<std::uint64_t>)(m_compaction_fail_streak + 3, 8));
+        m_compaction_next_retry_seq = m_next_record + backoff;
+        // .record is already durable; retry compaction on a later write.
+        OutputDebugStringA("Journal compaction deferred; durable records retained.\n");
+    }
+}
+auto task_journal_t::flush() -> void
+{
+    std::lock_guard lock{m_mutex};
+    if (m_finished) return;
+    if (!m_initial_saved || m_dirty || !m_pending_progress.empty() || has_pending_retire_locked())
+        save_locked();
+}
+auto task_journal_t::flush_count() const -> std::uint64_t
+{
+    std::lock_guard lock{m_mutex};
+    return m_flush_count;
+}
+auto task_journal_t::record_count_since_snapshot() const -> std::uint64_t
+{
+    std::lock_guard lock{m_mutex};
+    return m_next_record - m_snapshot_seq;
+}
+auto task_journal_t::maybe_flush_locked() -> void
+{
+    const auto age = std::chrono::steady_clock::now() - m_last_flush;
+    if (!m_initial_saved || m_coalesce_limit <= 1 ||
+        m_coalesced_events >= m_coalesce_limit || age >= m_coalesce_window)
+    {
+        save_locked();
     }
 }
 auto task_journal_t::save_locked() -> void
 {
+    bool wrote{};
+    for (auto it = m_pending_progress.begin(); it != m_pending_progress.end();)
+    {
+        storage_atomic_write(m_path / (storage_digest(it->first) + ".progress"), it->second.dump());
+        it = m_pending_progress.erase(it);
+        wrote = true;
+    }
     if (!m_initial_saved)
     {
-        storage_atomic_write(m_path/"state",m_data.dump());
-        m_initial_saved=true;
+        m_data["last_seq"] = m_snapshot_seq;
+        storage_atomic_write(m_path / "state", m_data.dump());
+        m_initial_saved = true;
+        wrote = true;
     }
-    else
+    else if (m_dirty || has_pending_retire_locked())
     {
-        // Persist only this change, never the accumulated entity/routing table.
-        // Atomic files make interrupted writes ignorable (.tmp); the initial
-        // intent plus the ordered records reconstruct the in-memory snapshot.
-        storage_atomic_write(m_path/std::format("{:020}.record",m_next_record),m_pending.dump());
-        ++m_next_record;
+        std::vector<std::string> eff_intents;
+        if (!m_pending_retire_intents.empty())
+        {
+            const bool has_obj = m_data.contains("create_intents") && m_data.at("create_intents").is_object();
+            for (const auto& k : m_pending_retire_intents)
+                if ((has_obj && m_data.at("create_intents").contains(k)) || m_restored_intents.contains(k))
+                    eff_intents.push_back(k);
+        }
+        std::vector<std::string> eff_confirmed;
+        if (!m_pending_retire_confirmed.empty() &&
+            m_data.contains("confirmed_blobs") && m_data.at("confirmed_blobs").is_object())
+        {
+            const auto& obj = m_data.at("confirmed_blobs");
+            for (const auto& k : m_pending_retire_confirmed)
+                if (obj.contains(k)) eff_confirmed.push_back(k);
+        }
+        std::vector<std::string> eff_allocs;
+        if (!m_pending_retire_allocations.empty() &&
+            m_data.contains("allocations") && m_data.at("allocations").is_object())
+        {
+            const auto& obj = m_data.at("allocations");
+            for (const auto& k : m_pending_retire_allocations)
+                if (obj.contains(k)) eff_allocs.push_back(k);
+        }
+        std::vector<std::string> eff_routing;
+        if (!m_pending_retire_routing.empty() &&
+            m_data.contains("routing") && m_data.at("routing").is_object())
+        {
+            const auto& r = m_data.at("routing");
+            const bool has_owners = r.contains("owners") && r.at("owners").is_object();
+            const bool has_kinds = r.contains("kinds") && r.at("kinds").is_object();
+            for (const auto& k : m_pending_retire_routing)
+                if ((has_owners && r.at("owners").contains(k)) || (has_kinds && r.at("kinds").contains(k)))
+                    eff_routing.push_back(k);
+        }
+        std::vector<std::string> eff_fields;
+        if (!m_pending_retire_fields.empty() && m_data.is_object())
+        {
+            for (const auto& k : m_pending_retire_fields)
+                if (m_data.contains(k)) eff_fields.push_back(k);
+        }
+
+        const bool any_retire = !eff_intents.empty() || !eff_confirmed.empty() ||
+                                !eff_allocs.empty() || !eff_routing.empty() || !eff_fields.empty();
+        if (!m_dirty && !any_retire)
+        {
+            m_pending_retire_intents.clear();
+            m_pending_retire_confirmed.clear();
+            m_pending_retire_allocations.clear();
+            m_pending_retire_routing.clear();
+            m_pending_retire_fields.clear();
+        }
+        else
+        {
+            nlohmann::json record = m_pending;
+            if (any_retire)
+            {
+                auto strip_keys = [](nlohmann::json& obj, const char* section, const std::vector<std::string>& keys)
+                {
+                    if (keys.empty() || !obj.contains(section) || !obj.at(section).is_object())
+                        return;
+                    auto& sec = obj.at(section);
+                    for (const auto& k : keys) sec.erase(k);
+                    if (sec.empty()) obj.erase(section);
+                };
+                strip_keys(record, "create_intents", eff_intents);
+                strip_keys(record, "confirmed_blobs", eff_confirmed);
+                strip_keys(record, "allocations", eff_allocs);
+                strip_keys(record, "fields", eff_fields);
+                if (!eff_routing.empty() && record.contains("routing") && record.at("routing").is_object())
+                {
+                    strip_keys(record.at("routing"), "owners", eff_routing);
+                    strip_keys(record.at("routing"), "kinds", eff_routing);
+                    if (record.at("routing").empty()) record.erase("routing");
+                }
+                nlohmann::json retire_json = nlohmann::json::object();
+                if (!eff_intents.empty()) retire_json["create_intents"] = eff_intents;
+                if (!eff_confirmed.empty()) retire_json["confirmed_blobs"] = eff_confirmed;
+                if (!eff_allocs.empty()) retire_json["allocations"] = eff_allocs;
+                if (!eff_routing.empty()) retire_json["routing"] = eff_routing;
+                if (!eff_fields.empty()) retire_json["fields"] = eff_fields;
+                record["retire"] = std::move(retire_json);
+            }
+            // Persist only this change, never the accumulated entity/routing table.
+            // Atomic files make interrupted writes ignorable (.tmp); the initial
+            // intent plus the ordered records reconstruct the in-memory snapshot.
+            storage_atomic_write(m_path / std::format("{:020}.record", m_next_record), record.dump());
+            ++m_next_record;
+
+            if (!eff_intents.empty())
+            {
+                if (m_data.contains("create_intents") && m_data.at("create_intents").is_object())
+                    for (const auto& k : eff_intents) m_data["create_intents"].erase(k);
+                for (const auto& k : eff_intents) m_restored_intents.erase(k);
+            }
+            if (!eff_confirmed.empty() && m_data.contains("confirmed_blobs") && m_data.at("confirmed_blobs").is_object())
+                for (const auto& k : eff_confirmed) m_data["confirmed_blobs"].erase(k);
+            if (!eff_allocs.empty() && m_data.contains("allocations") && m_data.at("allocations").is_object())
+                for (const auto& k : eff_allocs) m_data["allocations"].erase(k);
+            if (!eff_routing.empty() && m_data.contains("routing") && m_data.at("routing").is_object())
+            {
+                if (m_data["routing"].contains("owners") && m_data["routing"]["owners"].is_object())
+                    for (const auto& k : eff_routing) m_data["routing"]["owners"].erase(k);
+                if (m_data["routing"].contains("kinds") && m_data["routing"]["kinds"].is_object())
+                    for (const auto& k : eff_routing) m_data["routing"]["kinds"].erase(k);
+            }
+            if (!eff_fields.empty() && m_data.is_object())
+                for (const auto& k : eff_fields) m_data.erase(k);
+
+            m_pending = nlohmann::json::object();
+            m_pending_retire_intents.clear();
+            m_pending_retire_confirmed.clear();
+            m_pending_retire_allocations.clear();
+            m_pending_retire_routing.clear();
+            m_pending_retire_fields.clear();
+            m_dirty = false;
+            wrote = true;
+            if (m_compaction_threshold > 0 && (m_next_record - m_snapshot_seq) >= m_compaction_threshold &&
+                m_next_record >= m_compaction_next_retry_seq)
+            {
+                compact_locked();
+            }
+        }
     }
-    m_pending=nlohmann::json::object();
-    m_dirty=false;
+    m_pending = nlohmann::json::object();
+    m_dirty = false;
+    if (wrote)
+    {
+        ++m_flush_count;
+        m_coalesced_events = 0;
+        m_last_flush = std::chrono::steady_clock::now();
+    }
 }
 auto task_journal_t::data() const -> nlohmann::json
 {
@@ -328,6 +711,8 @@ auto task_journal_t::progress(std::string_view key) const -> std::optional<nlohm
 {
     std::lock_guard lock{m_mutex};
     if (m_finished) return std::nullopt;
+    if (const auto pending = m_pending_progress.find(std::string{key}); pending != m_pending_progress.end())
+        return pending->second;
     const auto path=m_path/(storage_digest(key)+".progress");
     if (!std::filesystem::exists(path)) return std::nullopt;
     return nlohmann::json::parse(storage_read(path));
@@ -335,7 +720,18 @@ auto task_journal_t::progress(std::string_view key) const -> std::optional<nlohm
 auto task_journal_t::progress(std::string_view key, const nlohmann::json& value) -> void
 {
     std::lock_guard lock{m_mutex};
-    if (!m_finished) storage_atomic_write(m_path/(storage_digest(key)+".progress"),value.dump());
+    if (m_finished) return;
+    storage_atomic_write(m_path/(storage_digest(key)+".progress"),value.dump());
+    m_pending_progress.erase(std::string{key});
+    ++m_flush_count;
+}
+auto task_journal_t::progress_coalesced(std::string_view key, const nlohmann::json& value) -> void
+{
+    std::lock_guard lock{m_mutex};
+    if (m_finished) return;
+    m_pending_progress.insert_or_assign(std::string{key}, value);
+    ++m_coalesced_events;
+    maybe_flush_locked();
 }
 auto task_journal_t::record_routing(const std::vector<std::string>& ids, const std::string& address,
                                    const std::string& type) -> void
@@ -344,6 +740,7 @@ auto task_journal_t::record_routing(const std::vector<std::string>& ids, const s
     if (m_finished) return;
     for (const auto& id : ids)
     {
+        m_pending_retire_routing.erase(id);
         auto& owner=m_data["routing"]["owners"][id];
         if (owner!=address)
         { owner=address; m_pending["routing"]["owners"][id]=address; m_dirty=true; }
@@ -356,11 +753,187 @@ auto task_journal_t::record_routing(const std::vector<std::string>& ids, const s
     }
     if (m_dirty) save_locked();
 }
+auto task_journal_t::confirm_blobs(const std::vector<std::string>& ids) -> void
+{
+    std::lock_guard lock{m_mutex};
+    if (m_finished || ids.empty()) return;
+    std::vector<std::string> added;
+    for (const auto& id : ids)
+    {
+        if (id.empty()) continue;
+        m_pending_retire_confirmed.erase(id);
+        const bool already = m_data.contains("confirmed_blobs") &&
+            m_data.at("confirmed_blobs").is_object() &&
+            m_data.at("confirmed_blobs").value(id, false);
+        if (!already)
+        {
+            m_data["confirmed_blobs"][id] = true;
+            m_pending["confirmed_blobs"][id] = true;
+            added.push_back(id);
+            m_dirty = true;
+        }
+    }
+    if (m_dirty)
+    {
+        try { save_locked(); }
+        catch (...)
+        {
+            for (const auto& id : added)
+            {
+                if (m_data.contains("confirmed_blobs") && m_data.at("confirmed_blobs").is_object())
+                    m_data["confirmed_blobs"].erase(id);
+                if (m_pending.contains("confirmed_blobs") && m_pending["confirmed_blobs"].is_object())
+                    m_pending["confirmed_blobs"].erase(id);
+            }
+            if (m_pending.contains("confirmed_blobs") && m_pending["confirmed_blobs"].empty())
+                m_pending.erase("confirmed_blobs");
+            if (m_pending.empty()) m_dirty = false;
+            throw;
+        }
+    }
+}
+auto task_journal_t::confirm_blobs_coalesced(const std::vector<std::string>& ids) -> void
+{
+    std::lock_guard lock{m_mutex};
+    if (m_finished || ids.empty()) return;
+    for (const auto& id : ids)
+    {
+        if (id.empty()) continue;
+        m_pending_retire_confirmed.erase(id);
+        const bool already = m_data.contains("confirmed_blobs") &&
+            m_data.at("confirmed_blobs").is_object() &&
+            m_data.at("confirmed_blobs").value(id, false);
+        if (!already)
+        {
+            m_data["confirmed_blobs"][id] = true;
+            m_pending["confirmed_blobs"][id] = true;
+            m_dirty = true;
+        }
+    }
+    ++m_coalesced_events;
+    if (m_dirty) maybe_flush_locked();
+}
+auto task_journal_t::is_blob_confirmed(std::string_view id) const -> bool
+{
+    std::lock_guard lock{m_mutex};
+    if (!m_data.contains("confirmed_blobs") || !m_data.at("confirmed_blobs").is_object())
+        return false;
+    return m_data.at("confirmed_blobs").value(std::string{id}, false);
+}
+auto task_journal_t::record_create_intents(const std::vector<blob_create_verify_t>& intents) -> void
+{
+    std::lock_guard lock{m_mutex};
+    if (m_finished || intents.empty()) return;
+    std::vector<std::pair<std::string, std::optional<nlohmann::json>>> previous;
+    for (const auto& intent : intents)
+    {
+        if (intent.id.empty()) continue;
+        m_pending_retire_intents.erase(intent.id);
+        nlohmann::json value{
+            {"space", intent.expected_space},
+            {"name_sha256", intent.expected_name_sha256},
+            {"desc_sha256", intent.expected_desc_sha256},
+            {"op_nonce", intent.op_nonce},
+            {"durable_reservation", intent.durable_reservation}
+        };
+        const bool same = m_data.contains("create_intents") &&
+            m_data.at("create_intents").is_object() &&
+            m_data.at("create_intents").contains(intent.id) &&
+            m_data.at("create_intents").at(intent.id) == value;
+        if (!same)
+        {
+            std::optional<nlohmann::json> prev;
+            if (m_data.contains("create_intents") && m_data.at("create_intents").is_object() &&
+                m_data.at("create_intents").contains(intent.id))
+            {
+                prev = m_data.at("create_intents").at(intent.id);
+            }
+            previous.emplace_back(intent.id, std::move(prev));
+            m_data["create_intents"][intent.id] = value;
+            m_pending["create_intents"][intent.id] = std::move(value);
+            m_dirty = true;
+        }
+    }
+    if (m_dirty)
+    {
+        try { save_locked(); }
+        catch (...)
+        {
+            for (const auto& [id, prev] : previous)
+            {
+                if (prev)
+                    m_data["create_intents"][id] = *prev;
+                else if (m_data.contains("create_intents") && m_data["create_intents"].is_object())
+                    m_data["create_intents"].erase(id);
+                if (m_pending.contains("create_intents") && m_pending["create_intents"].is_object())
+                    m_pending["create_intents"].erase(id);
+            }
+            if (m_pending.contains("create_intents") && m_pending["create_intents"].empty())
+                m_pending.erase("create_intents");
+            if (m_pending.empty()) m_dirty = false;
+            throw;
+        }
+    }
+}
+auto task_journal_t::create_intent(std::string_view id) const -> std::optional<blob_create_verify_t>
+{
+    std::lock_guard lock{m_mutex};
+    if (!m_data.contains("create_intents") || !m_data.at("create_intents").is_object())
+        return std::nullopt;
+    const auto key = std::string{id};
+    const auto& intents = m_data.at("create_intents");
+    const auto found = intents.find(key);
+    if (found == intents.end() || !found->is_object()) return std::nullopt;
+    return blob_create_verify_t{
+        key,
+        found->at("space").get<std::string>(),
+        found->at("name_sha256").get<std::string>(),
+        found->at("desc_sha256").get<std::string>(),
+        found->value("op_nonce", std::string{}),
+        found->value("durable_reservation", false)
+    };
+}
+auto task_journal_t::has_restored_create_intent(std::string_view id) const -> bool
+{
+    std::lock_guard lock{m_mutex};
+    return m_restored_intents.contains(std::string{id});
+}
+auto task_journal_t::retire_coalesced(const journal_retire_t& retire) -> void
+{
+    std::lock_guard lock{m_mutex};
+    if (m_finished || retire.empty()) return;
+    for (const auto& id : retire.create_intents)
+        if (!id.empty()) m_pending_retire_intents.insert(id);
+    for (const auto& id : retire.confirmed_blobs)
+        if (!id.empty()) m_pending_retire_confirmed.insert(id);
+    for (const auto& key : retire.allocations)
+        if (!key.empty()) m_pending_retire_allocations.insert(key);
+    for (const auto& id : retire.routing)
+        if (!id.empty()) m_pending_retire_routing.insert(id);
+    for (const auto& key : retire.fields)
+        if (!key.empty()) m_pending_retire_fields.insert(key);
+    ++m_coalesced_events;
+    if (has_pending_retire_locked())
+        maybe_flush_locked();
+}
+auto task_journal_t::compact_now() -> void
+{
+    std::lock_guard lock{m_mutex};
+    if (m_finished) return;
+    if (!m_initial_saved || m_dirty || !m_pending_progress.empty() || has_pending_retire_locked())
+        save_locked();
+    if (m_initial_saved && m_next_record > m_snapshot_seq)
+    {
+        m_compaction_next_retry_seq = 0;
+        compact_locked();
+    }
+}
 auto task_journal_t::set(std::string key, nlohmann::json value) -> void
 {
     std::lock_guard lock{m_mutex};
     if (m_finished)
         return;
+    m_pending_retire_fields.erase(key);
     const auto found=m_data.find(key);
     if (found==m_data.end() || *found!=value)
     { m_pending["fields"][key]=value; m_data[std::move(key)] = std::move(value); m_dirty=true; }
@@ -372,9 +945,10 @@ auto task_journal_t::allocate(std::string key, std::size_t count,
                               const nlohmann::json& fields, const std::string& address, const std::string& type)
     -> std::vector<std::string>
 {
-    std::lock_guard lock{m_mutex};
+    std::unique_lock lock{m_mutex};
     if (m_finished)
         throw std::runtime_error{"Task cancelled."};
+    m_pending_retire_allocations.erase(key);
     auto& entries{m_data["allocations"]};
     std::vector<std::string> result;
     if (entries.contains(key))
@@ -385,18 +959,36 @@ auto task_journal_t::allocate(std::string key, std::size_t count,
     }
     else
     {
-        result=reserve(count);
-        if (result.size()!=count) throw std::runtime_error{"Incomplete ID reservation."};
-        m_pending["allocations"][key]=result;
-        entries[std::move(key)]=result;
-        m_dirty=true;
+        lock.unlock();
+        result = reserve(count);
+        lock.lock();
+        if (m_finished)
+            throw std::runtime_error{"Task cancelled."};
+        auto& refreshed{m_data["allocations"]};
+        if (refreshed.contains(key))
+        {
+            result = refreshed.at(key).get<std::vector<std::string>>();
+            if (result.size() != count)
+                throw std::runtime_error{"Upload source changed since the saved task."};
+        }
+        else
+        {
+            if (result.size()!=count) throw std::runtime_error{"Incomplete ID reservation."};
+            m_pending["allocations"][key]=result;
+            refreshed[std::move(key)]=result;
+            m_dirty=true;
+        }
     }
     for (const auto& [field,value] : fields.items())
+    {
+        m_pending_retire_fields.erase(field);
         if (!m_data.contains(field) || m_data.at(field)!=value)
         { m_data[field]=value; m_pending["fields"][field]=value; m_dirty=true; }
+    }
     if (!address.empty())
         for (const auto& id : result)
         {
+            m_pending_retire_routing.erase(id);
             for (const auto& [kind,value] : std::array<std::pair<std::string,std::string>,2>{{{"owners",address},{"kinds",type}}})
             {
                 if (value.empty()) continue;
@@ -430,6 +1022,13 @@ auto task_journal_t::finish() -> void
     if (m_finished)
         return;
     update_index(m_path.filename().string(), false);
+    m_pending_progress.clear();
+    m_pending_retire_intents.clear();
+    m_pending_retire_confirmed.clear();
+    m_pending_retire_allocations.clear();
+    m_pending_retire_routing.clear();
+    m_pending_retire_fields.clear();
+    m_dirty = false;
     m_finished = true;
     // The small index must be durable before publishing completion. Removing
     // tens of thousands of response files must not block input/rendering.

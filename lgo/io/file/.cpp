@@ -9,6 +9,38 @@ import lgo.container.str;
 
 namespace lgo
 {
+    auto utf8_path(std::string_view utf8) -> std::filesystem::path
+    {
+        if (utf8.empty()) return {};
+        return std::filesystem::path{ to_wstring(std::string{ utf8 }) };
+    }
+
+    auto path_utf8(const std::filesystem::path& path) -> std::string
+    {
+        const auto w{ path.wstring() };
+        if (w.empty()) return {};
+        return to_string(w);
+    }
+
+    auto path_generic_utf8(const std::filesystem::path& path) -> std::string
+    {
+        const auto w{ path.generic_wstring() };
+        if (w.empty()) return {};
+        return to_string(w);
+    }
+
+    auto is_reparse_or_symlink(const std::filesystem::path& path, std::error_code& ec) -> bool
+    {
+        ec.clear();
+        const auto attrs{ GetFileAttributesW(path.c_str()) };
+        if (attrs == INVALID_FILE_ATTRIBUTES)
+        {
+            ec = std::error_code{ static_cast<int>(GetLastError()), std::system_category() };
+            return false;
+        }
+        return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+
     auto create_ofstream
     (
         const std::string& path,
@@ -17,7 +49,7 @@ namespace lgo
     -> std::ofstream
     {
         std::ofstream out{};
-        out.open(path, mode);
+        out.open(utf8_path(path), mode);
         if (!out.fail())
         {
             out.exceptions(file_exception_mask);
@@ -45,7 +77,7 @@ namespace lgo
     -> std::ifstream
     {
         std::ifstream out{};
-        out.open(path, mode);
+        out.open(utf8_path(path), mode);
         if (!out.fail())
         {
             out.exceptions(file_exception_mask);
@@ -60,10 +92,11 @@ namespace lgo
     )
     -> std::fstream
     {
+        const auto native_path{ utf8_path(path) };
         std::fstream out{};
-        out.open(path, std::ios_base::out | std::ios_base::app);
+        out.open(native_path, std::ios_base::out | std::ios_base::app);
         out.close();
-        out.open(path, mode);
+        out.open(native_path, mode);
         if (out.rdstate() != std::ios_base::goodbit)
         {
             throw internal_error_t{ "create_fstream" };
@@ -138,7 +171,7 @@ namespace lgo
                 state.stream.close();
                 state.stream.clear();
                 state.path = get_logfile_path();
-                state.stream.open(state.path, std::ios::binary | std::ios::app);
+                state.stream.open(utf8_path(state.path), std::ios::binary | std::ios::app);
             }
             state.stream.write(in.data(), static_cast<std::streamsize>(in.size()));
             state.stream.flush();
@@ -156,9 +189,10 @@ namespace lgo
 
     auto init_logfile(const std::string& path) -> bool
     {
-        const auto parent{ std::filesystem::path{ path }.parent_path() };
+        const auto native_path{ utf8_path(path) };
+        const auto parent{ native_path.parent_path() };
         if (!parent.empty()) std::filesystem::create_directories(parent);
-        std::ofstream next{path, std::ios::binary | std::ios::app};
+        std::ofstream next{native_path, std::ios::binary | std::ios::app};
         if (!next)
             throw std::runtime_error{"Cannot open log file: " + path};
         auto &state{logfile()};

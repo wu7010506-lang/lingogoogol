@@ -23,6 +23,33 @@ namespace
         if (account->appdata()) data["parents"] = {"appDataFolder"};
         return data;
     }
+
+    auto account_space(const google_easy_t& easy) -> std::string
+    {
+        auto account = easy.m_account_context ? std::static_pointer_cast<google_account_t>(easy.m_account_context) :
+                                               google_account_t::default_shared();
+        return account->appdata() ? "appDataFolder" : "drive";
+    }
+
+    auto build_single_write_payload(const google_easy_t& ctx, std::string_view id,
+                                    const std::string& name_str, const std::string& content_str,
+                                    bool durable_reservation)
+        -> std::pair<std::string, blob_create_verify_t>
+    {
+        if (id.empty() || id == "null")
+            throw std::invalid_argument{ "Missing pre-generated blob ID." };
+        const auto space = account_space(ctx);
+        const auto name_sha = storage_digest(name_str);
+        const auto desc_sha = storage_digest(content_str);
+        const auto op_nonce = storage_digest(std::string{id} + "|" + name_sha + "|" + desc_sha).substr(0, 32);
+        auto data = upload_metadata(ctx, name_str, content_str);
+        data["id"] = id;
+        data["appProperties"] = nlohmann::json{{"lgoOp", op_nonce}};
+        blob_create_verify_t verify{
+            std::string{id}, space, name_sha, desc_sha, op_nonce, durable_reservation
+        };
+        return { data.dump(), std::move(verify) };
+    }
 }
 
 auto blob_upload(google_easy_t& easy, std::string name, std::string content) -> void
@@ -54,7 +81,10 @@ auto blob_upload(google_batch_t& batch, std::string name, std::string content) -
 
 auto blob_upload_run(google_easy_t& easy, std::string name, std::string content) -> std::string
 {
+	const auto preserved_deadline = easy.deadline();
 	easy.clear();
+	if (preserved_deadline != std::chrono::steady_clock::time_point{})
+		easy.set_deadline(preserved_deadline);
 	easy.path_set("/drive/v3/files");
 	easy.query_set("fields", "id");
 	easy.header_set("Content-Type", "application/json; charset=UTF-8");
@@ -65,6 +95,106 @@ auto blob_upload_run(google_easy_t& easy, std::string name, std::string content)
     easy.run();
 	std::string response{ easy.payload() };
 	return nlohmann::json::parse(response)["id"];
+}
+
+auto blob_generate_ids(google_easy_t& easy, std::size_t count, std::string space) -> void
+{
+    const auto clamped = std::clamp<std::size_t>(count, 1, 1000);
+    easy.clear();
+    if (space.empty()) space = account_space(easy);
+    easy.path_set("/drive/v3/files/generateIds");
+    easy.query_set("count", std::to_string(clamped));
+    easy.query_set("space", space);
+    easy.method_get();
+}
+
+auto blob_generate_ids_parse(std::string_view payload, std::string_view expected_space)
+    -> std::vector<std::string>
+{
+    const auto data = nlohmann::json::parse(payload, nullptr, false);
+    if (!data.is_object())
+        throw std::runtime_error{ "Invalid generatedIds response." };
+    if (const auto sp = data.find("space"); sp != data.end())
+    {
+        if (!sp->is_string() ||
+            (!expected_space.empty() && sp->get_ref<const std::string&>() != expected_space))
+            throw std::runtime_error{ "Invalid generatedIds response space." };
+    }
+    const auto ids_it = data.find("ids");
+    if (ids_it == data.end() || !ids_it->is_array())
+        throw std::runtime_error{ "Invalid generatedIds response ids." };
+    std::vector<std::string> out;
+    out.reserve(ids_it->size());
+    std::unordered_set<std::string> seen;
+    for (const auto& entry : *ids_it)
+    {
+        if (!entry.is_string())
+            throw std::runtime_error{ "Invalid generatedIds entry type." };
+        const auto& id = entry.get_ref<const std::string&>();
+        if (id.empty() || id == "null" ||
+            std::ranges::any_of(id, [](unsigned char c) { return c < 32 || c == '/' || c == '\\'; }))
+            throw std::runtime_error{ "Invalid generatedIds entry value." };
+        if (seen.insert(id).second) out.push_back(id);
+    }
+    if (out.empty())
+        throw std::runtime_error{ "Empty generatedIds response." };
+    return out;
+}
+
+auto blob_create_prepare(google_easy_t& easy, blob_opt_t blob, bool durable_reservation) -> void
+{
+    const auto name_str = blob.m_name ? blob.m_name->dump() : std::string{};
+    const auto desc_str = blob.m_content ? blob.m_content->dump() : std::string{};
+    auto [body, verify] = build_single_write_payload(easy, blob.m_id, name_str, desc_str, durable_reservation);
+    easy.clear();
+    easy.path_set("/drive/v3/files");
+    easy.query_set("fields", "id");
+    easy.header_set("Content-Type", "application/json; charset=UTF-8");
+    easy.method_post(std::move(body));
+    easy.set_create_verify(std::move(verify));
+}
+
+auto blob_create_prepare(google_easy_t& easy, blob_str_opt_t blob, bool durable_reservation) -> void
+{
+    const auto name_str = blob.m_name.value_or(std::string{});
+    const auto desc_str = blob.m_content.value_or(std::string{});
+    auto [body, verify] = build_single_write_payload(easy, blob.m_id, name_str, desc_str, durable_reservation);
+    easy.clear();
+    easy.path_set("/drive/v3/files");
+    easy.query_set("fields", "id");
+    easy.header_set("Content-Type", "application/json; charset=UTF-8");
+    easy.method_post(std::move(body));
+    easy.set_create_verify(std::move(verify));
+}
+
+auto blob_create_prepare(google_batch_t& batch, blob_opt_t blob, bool durable_reservation) -> void
+{
+    const auto name_str = blob.m_name ? blob.m_name->dump() : std::string{};
+    const auto desc_str = blob.m_content ? blob.m_content->dump() : std::string{};
+    auto [body, verify] = build_single_write_payload(batch, blob.m_id, name_str, desc_str, durable_reservation);
+    const auto part_id = batch.request_add();
+    http_request_t& request{ batch.request_get(part_id) };
+    request.method_set("POST");
+    request.path_set("/drive/v3/files");
+    request.query_set("fields", "id");
+    request.header_set("Content-Type", "application/json; charset=UTF-8");
+    request.body_set(std::move(body));
+    batch.set_part_create_verify(part_id, std::move(verify));
+}
+
+auto blob_create_prepare(google_batch_t& batch, blob_str_opt_t blob, bool durable_reservation) -> void
+{
+    const auto name_str = blob.m_name.value_or(std::string{});
+    const auto desc_str = blob.m_content.value_or(std::string{});
+    auto [body, verify] = build_single_write_payload(batch, blob.m_id, name_str, desc_str, durable_reservation);
+    const auto part_id = batch.request_add();
+    http_request_t& request{ batch.request_get(part_id) };
+    request.method_set("POST");
+    request.path_set("/drive/v3/files");
+    request.query_set("fields", "id");
+    request.header_set("Content-Type", "application/json; charset=UTF-8");
+    request.body_set(std::move(body));
+    batch.set_part_create_verify(part_id, std::move(verify));
 }
 
 auto blob_update(google_easy_t& easy, blob_opt_t blob) -> void

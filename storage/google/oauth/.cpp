@@ -370,16 +370,13 @@ namespace
         curl_easy_getinfo(easy.get(),CURLINFO_RESPONSE_CODE,&response.status);
         if (http_error_log_matches(response.status))
         {
-            std::string request_text{(method.empty() ? (body.empty() ? "GET" : "POST") : method) +
-                " " + url + " HTTP/1.1\r\n"};
-            for (const auto& header : headers) request_text += header + "\r\n";
-            request_text += "\r\n" + body;
-            std::string response_text{"HTTP " + std::to_string(response.status) + "\r\n"};
-            curl_header* header{};
-            while ((header = curl_easy_nextheader(easy.get(),CURLH_HEADER,-1,header)))
-                response_text += std::string{header->name} + ": " + header->value + "\r\n";
-            response_text += "\r\n" + response.body;
-            log_http_error_exchange(response.status,request_text,response_text,"Google OAuth HTTP");
+            const auto qpos = url.find('?');
+            const auto safe_url = qpos == std::string::npos ? url : url.substr(0, qpos);
+            const auto verb = method.empty() ? (body.empty() ? "GET" : "POST") : method;
+            log_http_error_exchange(response.status,
+                verb + " " + safe_url + " (" + std::to_string(body.size()) + "B)",
+                "HTTP " + std::to_string(response.status) + " (" + std::to_string(response.body.size()) + "B)",
+                "Google OAuth HTTP");
         }
         return response;
     }
@@ -723,14 +720,29 @@ auto google_oauth_user_t::cloud_request(const std::string& method, const std::st
     require(url.starts_with("https://cloudresourcemanager.googleapis.com/") ||
         url.starts_with("https://serviceusage.googleapis.com/") ||
         url.starts_with("https://iam.googleapis.com/"),"Unexpected Google Cloud endpoint.");
+    auto refresh_if_stale = [&](std::string_view stale_access) -> oauth_tokens_t
+    {
+        std::lock_guard lock{m_impl->mutex};
+        const bool expired = m_impl->tokens.expires <= std::time(nullptr) + 60;
+        const bool same_stale = !stale_access.empty() && m_impl->tokens.access == stale_access;
+        if ((!stale_access.empty() && !same_stale) || (stale_access.empty() && !expired))
+            return m_impl->tokens;
+        auto next = exchange(m_impl->client, *m_impl->key, "grant_type=refresh_token&refresh_token=" +
+            percent(m_impl->tokens.refresh), {}, m_impl->tokens, control);
+        const auto old = m_impl->tokens;
+        m_impl->tokens = std::move(next);
+        try { m_impl->save(); }
+        catch (...) { m_impl->tokens = old; throw; }
+        return m_impl->tokens;
+    };
     for (int attempt{}; attempt<2; ++attempt)
     {
         auto token = tokens();
-        if (token.expires<=std::time(nullptr)+60) token = refresh(control);
+        if (token.expires<=std::time(nullptr)+60) token = refresh_if_stale({});
         const auto response = request(url,body,{"Authorization: Bearer "+token.access,
             "Content-Type: application/json; charset=UTF-8"},control,method);
         if (response.status!=401 || attempt) return {response.status,response.body};
-        refresh(control);
+        refresh_if_stale(token.access);
     }
     throw std::runtime_error{"Google Cloud authorization failed."};
 }

@@ -15,6 +15,13 @@ import lgo.GUI.object.std;
 
 export namespace lgo
 {
+    enum class button_style_t
+    {
+        secondary,
+        primary,
+        danger
+    };
+
     template<typename t_type>
     class button_template_t: public GUI_object_t
     {
@@ -303,6 +310,11 @@ export namespace lgo
         );
 
         auto depth_range_get() const -> depth_range_t;
+        auto set_idle_color(color_t color) -> void
+        {
+            m_color = color;
+            t_text::set_color(color);
+        }
 
         auto button_enabled(bool enabled) -> void;
         auto button_move(pos_2D) -> void;
@@ -337,13 +349,13 @@ export namespace lgo
     template<typename t_text>
     auto button_text_impl_t<t_text>::button_enabled(bool enabled) -> void
     {
-        t_text::set_color(enabled ? m_color : std_dark_gray);
+        t_text::set_color(enabled ? m_color : theme_text_muted);
     }
 
     template<typename t_text>
     auto button_text_impl_t<t_text>::button_move(pos_2D) -> void
     {
-        t_text::set_color(std_yellow);
+        t_text::set_color(theme_accent_hover);
         return;
     }
 
@@ -364,7 +376,7 @@ export namespace lgo
     template<typename t_text>
     auto button_text_impl_t<t_text>::button_left_release(pos_2D) -> void
     {
-        t_text::set_color(std_yellow);
+        t_text::set_color(theme_accent_hover);
         return;
     }
 
@@ -377,6 +389,12 @@ export namespace lgo
         engine_t* m_engine{};
         rect_border_t m_rect{};
         text_line_t m_text{};
+        button_style_t m_style{ button_style_t::secondary };
+        bool m_hovered{};
+        bool m_pressed{};
+        bool m_button_enabled{ true };
+
+        auto apply_visual_state() -> void;
     public:
         button_classic_impl_t() = default;
         button_classic_impl_t
@@ -400,6 +418,8 @@ export namespace lgo
         virtual auto log(std::uint32_t tab_count) const -> void override;
         
         auto visit_children(const child_visitor_t& visit) -> void override { visit(m_rect); visit(m_text); }
+        auto set_style(button_style_t style) -> void;
+        auto set_text(std::string display_text) -> void;
         auto button_enabled(bool enabled) -> void;
         auto button_move(pos_2D) -> void;
         auto button_leave() -> void;

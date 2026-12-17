@@ -76,7 +76,38 @@ export namespace lgo
     struct color_t
     {
         float R{}, G{}, B{};
+        auto operator==(const color_t&) const -> bool = default;
     };
+
+    constexpr auto pow24_unit(float x) -> float
+    {
+        if (x <= 0.0f) return 0.0f;
+        if (x >= 1.0f) return 1.0f;
+        const double xd{ static_cast<double>(x) };
+        const double x2{ xd * xd };
+        const double x4{ x2 * x2 };
+        const double t{ x4 * x4 * x4 }; // x^12
+        double lo{ 0.0 }, hi{ 1.0 };
+        for (int i{ 0 }; i < 40; ++i)
+        {
+            const double mid{ 0.5 * (lo + hi) };
+            const double m2{ mid * mid };
+            if (m2 * m2 * mid < t) lo = mid;
+            else hi = mid;
+        }
+        return static_cast<float>(0.5 * (lo + hi));
+    }
+
+    constexpr auto srgb_channel_to_linear(std::uint8_t channel) -> float
+    {
+        const float s{ static_cast<float>(channel) / 255.0f };
+        return s <= 0.04045f ? s / 12.92f : pow24_unit((s + 0.055f) / 1.055f);
+    }
+
+    constexpr auto color_from_srgb(std::uint8_t r, std::uint8_t g, std::uint8_t b) -> color_t
+    {
+        return { srgb_channel_to_linear(r), srgb_channel_to_linear(g), srgb_channel_to_linear(b) };
+    }
 
     enum class alignment_x
     {

@@ -384,7 +384,8 @@ auto directory_execute(directory_task_t& task) -> void
         std::map<std::string,std::string> copies;
         for (const auto& [group,originals] : groups)
         {
-            const auto address = task_owner(task,"copy-group:"+group,originals.size());
+            const auto address = task_owner(task,"copy-group:"+group,
+                static_cast<std::uint64_t>(originals.size()) * drive_write_quota_units);
             for (std::size_t offset{}; offset<originals.size(); offset+=100)
             {
                 const auto count = std::min<std::size_t>(100,originals.size()-offset);

@@ -12,6 +12,7 @@ import storage.http;
 import storage.google;
 import storage.kernel.load;
 import storage.kernel.runtime;
+export import storage.kernel.GUI.model;
 
 export {
     // Divs position children but do not transform their depth ranges. Keep
@@ -39,8 +40,34 @@ export {
         auto set_directory_header_font(const std::string& path) -> void;
         std::shared_ptr<lgo::scroll_t> m_breadcrumbs;
         std::string m_breadcrumb_folder;
+        std::vector<std::string> m_breadcrumb_ancestors;
         std::map<std::string, std::uint64_t> m_directory_rows;
+        struct visible_row_widget_t
+        {
+            std::shared_ptr<lgo::button_text_t<lgo::text_line_scroll_std_t>> label;
+            std::shared_ptr<lgo::text_line_std_t> size_label;
+            bool is_folder{};
+        };
+        std::vector<nlohmann::json> m_cached_entries_json;
+        std::vector<directory_entry_info_t> m_cached_entries;
+        std::vector<directory_entry_info_t> m_visible_entries;
+        std::vector<visible_row_widget_t> m_visible_row_widgets;
+        std::string m_cached_source;
+        std::shared_ptr<storage_session_t> m_cached_session;
+        std::optional<std::size_t> m_selected_index;
+        std::function<void()> m_rerender_directory;
         std::shared_ptr<lgo::button_classic_std_t> m_paste_button;
+        lgo::engine_t* m_engine{};
+        lgo::engine_t::callback_key_t* m_shortcut_key{};
+        std::shared_ptr<lgo::text_line_std_input_t> m_search_input;
+        std::string m_search_query;
+        std::string m_search_pending_query;
+        std::chrono::steady_clock::time_point m_search_dirty_at{};
+        bool m_search_dirty{};
+        std::shared_ptr<lgo::text_line_scroll_std_t> m_telemetry_text;
+        telemetry_sampler_t m_telemetry_sampler{};
+        std::chrono::steady_clock::time_point m_last_telemetry_update{};
+        std::string m_last_telemetry_text;
         std::function<void()> m_refresh;
         std::function<void()> m_reset_view;
         std::function<void(storage_settings_t)> m_apply_settings;
@@ -62,6 +89,7 @@ export {
             std::string source;
             nlohmann::json entity;
             bool copy{};
+            std::uint32_t clipboard_seq{};
         };
         std::optional<clipboard_t> m_clipboard;
         struct listing_t
@@ -79,6 +107,7 @@ export {
         std::shared_ptr<lgo::text_line_std_t> m_frame_rate{};
         std::shared_ptr<lgo::text_line_std_t> m_blob_queue_cycle_rate{};
         std::shared_ptr<lgo::text_line_std_t> m_blob_queue_count{};
+        std::shared_ptr<lgo::text_line_std_t> m_queue_overflow_text{};
         std::vector<std::shared_ptr<lgo::text_line_scroll_std_t>> m_load_easy_status{};
         std::shared_ptr<lgo::rect_t> m_diagnostics_backdrop;
         std::shared_ptr<lgo::text_line_scroll_std_t> m_diagnostics_summary;
@@ -143,6 +172,9 @@ export {
                               std::shared_ptr<task_journal_t> journal = {}) -> void;
     auto begin_task(load_state_t* state, std::shared_ptr<storage_session_t> session, std::string kind,
                     std::string path, std::string pos, std::shared_ptr<task_journal_t> journal = {}) -> void;
+    auto begin_upload_batch(load_state_t* state, std::shared_ptr<storage_session_t> session,
+                            std::vector<std::string> paths, std::string pos,
+                            std::shared_ptr<task_journal_t> journal = {}) -> void;
 
     constexpr std::size_t load_easy_count{transfer_slot_count};
 }

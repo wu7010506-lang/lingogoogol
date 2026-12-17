@@ -16,6 +16,7 @@ target_link_libraries(
         common
         external.curl
         storage.google.oauth
+        storage.state
         storage.encode
         storage.crypto
         storage.http.curl

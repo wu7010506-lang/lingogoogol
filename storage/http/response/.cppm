@@ -20,6 +20,7 @@ export
         auto status_code_get() const -> std::string;
         auto status_text_get() const -> std::string;
         auto header_get(std::string name) const -> std::string;
+        auto header_find(std::string_view name) const -> std::optional<std::string>;
         auto body_get() const -> std::string;
     };
 }

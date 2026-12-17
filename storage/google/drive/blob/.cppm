@@ -55,6 +55,15 @@ export
 	auto blob_upload(google_batch_t& batch, std::string name, std::string content) -> void;
 	auto blob_upload_run(google_easy_t& easy, std::string name, std::string content) -> std::string;
 
+	auto blob_generate_ids(google_easy_t& easy, std::size_t count, std::string space = {}) -> void;
+	auto blob_generate_ids_parse(std::string_view payload, std::string_view expected_space)
+		-> std::vector<std::string>;
+
+	auto blob_create_prepare(google_easy_t& easy, blob_opt_t blob, bool durable_reservation = true) -> void;
+	auto blob_create_prepare(google_easy_t& easy, blob_str_opt_t blob, bool durable_reservation = true) -> void;
+	auto blob_create_prepare(google_batch_t& batch, blob_opt_t blob, bool durable_reservation = true) -> void;
+	auto blob_create_prepare(google_batch_t& batch, blob_str_opt_t blob, bool durable_reservation = true) -> void;
+
 	auto blob_update(google_easy_t& easy, blob_opt_t blob) -> void;
 	auto blob_update(google_easy_t& easy, blob_str_opt_t blob) -> void;
 	auto blob_update(google_batch_t& batch, std::string id, std::string payload) -> void;

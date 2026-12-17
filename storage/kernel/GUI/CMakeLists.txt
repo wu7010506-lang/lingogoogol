@@ -6,8 +6,10 @@ target_sources(
         FILE_SET CXX_MODULES
         FILES
             .cppm
+            model.cppm
     PRIVATE
         .cpp
+        model.cpp
 )
 
 target_link_libraries(
@@ -23,6 +25,7 @@ target_link_libraries(
         lgo.GUI
         windowscodecs
         ole32
+        shell32
         storage.dialog
         storage.http
         storage.google

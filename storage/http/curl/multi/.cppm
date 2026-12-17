@@ -33,6 +33,7 @@ export
         auto read_progress(CURL* key) -> std::uint64_t;
         //Block until one of the handles has activity, or the timeout set or the internal timeout expires.
         auto poll(int timeout_ms) -> void;
+        auto wakeup() -> void;
 
         auto ready_nonempty() -> bool;
         //Returns the added t_easy with the response.

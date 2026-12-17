@@ -17,15 +17,24 @@ import lgo.GUI.Vulkan;
 namespace lgo
 {
     engine_t* rect_primitive_t::m_engine{};
+    bool rect_primitive_t::m_gpu_ready{};
     descriptor_set_layout_t rect_primitive_t::m_solid_descriptor_set_layout{ "rect.solid" };
     descriptor_set_layout_t rect_primitive_t::m_texture_descriptor_set_layout{ "rect.texture" };
     pipeline_state_t rect_primitive_t::m_solid_pipeline_state{};
     pipeline_state_t rect_primitive_t::m_texture_pipeline_state{};
     vk::raii::Sampler rect_primitive_t::m_sampler{ nullptr };
     buffer_t rect_primitive_t::m_cursor_vertices{};
+    std::mutex rect_primitive_t::m_allocator_mutex{};
+    std::uint64_t rect_primitive_t::m_gpu_epoch{};
+    std::vector<rect_primitive_t::vertex_slab_t> rect_primitive_t::m_vertex_slabs{};
+    std::vector<vk::raii::DescriptorPool> rect_primitive_t::m_descriptor_pools{};
 
     auto rect_primitive_t::create_vertex_buffer() -> void
     {
+        if (!m_gpu_ready || !m_engine)
+        {
+            return;
+        }
         if (m_texture_enable)
         {
             m_vertex_buffer_size = sizeof(texture_vertex_t) * vertex_data_len;
@@ -34,24 +43,62 @@ namespace lgo
         {
             m_vertex_buffer_size = sizeof(solid_vertex_t) * vertex_data_len;
         }
-        
-        m_vertex_buffer.init
+        static_assert(sizeof(solid_vertex_t) * vertex_data_len <= vertex_slot_stride);
+        static_assert(sizeof(texture_vertex_t) * vertex_data_len <= vertex_slot_stride);
+
+        std::lock_guard alloc_lock{ m_allocator_mutex };
+        if (m_instance_epoch == m_gpu_epoch && m_slab_index < m_vertex_slabs.size())
+        {
+            return;
+        }
+
+        for (std::size_t index{ 0 }; index < m_vertex_slabs.size(); ++index)
+        {
+            auto& slab{ m_vertex_slabs[index] };
+            if (!slab.free_slots.empty())
+            {
+                m_slab_index = index;
+                m_slab_slot = slab.free_slots.back();
+                slab.free_slots.pop_back();
+                m_instance_epoch = m_gpu_epoch;
+                return;
+            }
+            if (slab.next_slot < vertex_slab_slots)
+            {
+                m_slab_index = index;
+                m_slab_slot = slab.next_slot++;
+                m_instance_epoch = m_gpu_epoch;
+                return;
+            }
+        }
+
+        vertex_slab_t slab{};
+        const auto slab_bytes{ vertex_slot_stride * vertex_slab_slots };
+        slab.buffer.init
         ({
-            .name{ m_name.empty() ? std::string_view{ "rect.vertex" } : std::string_view{ m_name } },
+            .name{ "rect.vertex.slab." + std::to_string(m_vertex_slabs.size()) },
             .device_physical{ &m_engine->device_physical_get() },
             .device{ &m_engine->device_get() },
             .usage{ vk::BufferUsageFlagBits::eVertexBuffer },
             .property{ vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent },
-            .size{ m_vertex_buffer_size }
+            .size{ slab_bytes }
         });
+        slab.mapped = reinterpret_cast<std::byte*>(
+            slab.buffer.memory_get().interface_get().mapMemory(0, slab_bytes));
+        slab.next_slot = 1;
+        m_slab_index = m_vertex_slabs.size();
+        m_slab_slot = 0;
+        m_instance_epoch = m_gpu_epoch;
+        m_vertex_slabs.push_back(std::move(slab));
         return;
     }
 
     auto rect_primitive_t::upload_vertex_data() -> void
     try
     {
+        if (!m_gpu_ready || !m_engine) return;
         auto gpu_guard{ m_engine->gpu_lock() };
-        if (!m_engine->gpu_available()) return;
+        if (!m_gpu_ready || !m_engine->gpu_available()) return;
         std::unique_lock lock{ m_mutex };
         float pos_x{ static_cast<float>(m_pos.x) / static_cast<float>(m_engine->get_window_size().x) * 2.0f - 1.0f };
         float pos_y{ static_cast<float>(m_pos.y) / static_cast<float>(m_engine->get_window_size().y) * 2.0f - 1.0f };
@@ -135,6 +182,7 @@ namespace lgo
             };
             upload_vertex_data(vertex_data);
         }
+        m_vertex_dirty = false;
         return;
     }
 
@@ -146,29 +194,26 @@ namespace lgo
     template<typename t_type>
     auto rect_primitive_t::upload_vertex_data(const t_type& vertex_data) -> void
     {
-        auto vertex_ptr{ reinterpret_cast<const std::byte*>(vertex_data.data()) };
-        auto vertex_buffer_ptr
+        std::lock_guard alloc_lock{ m_allocator_mutex };
+        if (m_instance_epoch != m_gpu_epoch || m_slab_index >= m_vertex_slabs.size() ||
+            !m_vertex_slabs[m_slab_index].mapped)
         {
-            reinterpret_cast<std::byte*>
-            (
-                m_vertex_buffer.memory_get().interface_get().mapMemory
-                (
-                    0, 
-                    m_vertex_buffer_size
-                )
-            )
-        };
-        for (int i{ 0 }; i < m_vertex_buffer_size; ++i)
-        {
-            vertex_buffer_ptr[i] = vertex_ptr[i];
+            return;
         }
-        m_vertex_buffer.memory_get().interface_get().unmapMemory();
+        std::memcpy(
+            m_vertex_slabs[m_slab_index].mapped + static_cast<std::size_t>(m_slab_slot) * vertex_slot_stride,
+            vertex_data.data(),
+            m_vertex_buffer_size);
         return;
     }
 
     auto rect_primitive_t::init(engine_t* engine) -> void
     {
         m_engine = engine;
+        {
+            std::lock_guard alloc_lock{ m_allocator_mutex };
+            ++m_gpu_epoch;
+        }
 
         m_solid_descriptor_set_layout = descriptor_set_layout_t{ "rect.solid" };
         m_texture_descriptor_set_layout = descriptor_set_layout_t{ "rect.texture" };
@@ -318,12 +363,29 @@ namespace lgo
         };
         m_sampler = vk::raii::Sampler{ engine->device_get(), sampler_info };
         vulkan_name(engine->device_get(), *m_sampler, "rect.glyph.sampler");
+        m_gpu_ready = true;
 
         return;
     }
 
     auto rect_primitive_t::uninit() -> void
     {
+        m_gpu_ready = false;
+        {
+            std::lock_guard alloc_lock{ m_allocator_mutex };
+            ++m_gpu_epoch;
+            for (auto& slab : m_vertex_slabs)
+            {
+                if (slab.mapped && *slab.buffer.memory_get().interface_get())
+                {
+                    slab.buffer.memory_get().interface_get().unmapMemory();
+                }
+                slab.mapped = nullptr;
+                slab.buffer.clear();
+            }
+            m_vertex_slabs.clear();
+            m_descriptor_pools.clear();
+        }
         m_solid_descriptor_set_layout = {};
         m_texture_descriptor_set_layout = {};
         m_solid_pipeline_state = {};
@@ -331,6 +393,12 @@ namespace lgo
         m_sampler.clear();
         m_cursor_vertices.clear();
         return;
+    }
+
+    auto rect_primitive_t::shutdown() -> void
+    {
+        uninit();
+        m_engine = nullptr;
     }
 
     auto rect_primitive_t::render
@@ -407,48 +475,100 @@ namespace lgo
         create_gpu();
     }
 
+    rect_primitive_t::~rect_primitive_t()
+    {
+        if (m_engine)
+        {
+            auto gpu_guard{ m_engine->gpu_lock() };
+            release_gpu();
+        }
+        else
+        {
+            m_descriptor_set.release();
+        }
+    }
+
     auto rect_primitive_t::release_gpu() noexcept -> void
     {
-        m_descriptor_set.clear();
-        m_descriptor_pool.clear();
-        m_vertex_buffer.clear();
+        std::lock_guard alloc_lock{ m_allocator_mutex };
+        if (m_instance_epoch == m_gpu_epoch)
+        {
+            m_descriptor_set.clear();
+            if (m_slab_index < m_vertex_slabs.size())
+            {
+                m_vertex_slabs[m_slab_index].free_slots.push_back(m_slab_slot);
+            }
+        }
+        else
+        {
+            m_descriptor_set.release();
+        }
+        m_slab_index = std::numeric_limits<std::size_t>::max();
+        m_slab_slot = 0;
+        m_instance_epoch = 0;
     }
 
     auto rect_primitive_t::create_gpu() -> void
     try
     {
+        if (!m_gpu_ready || !m_engine) return;
         auto gpu_guard{ m_engine->gpu_lock() };
-        if (!m_engine->gpu_available()) return;
+        if (!m_gpu_ready || !m_engine->gpu_available()) return;
         create_vertex_buffer();
         upload_vertex_data();
         if (!m_engine->gpu_available()) return;
 
         if (m_texture_enable)
         {
-            vk::DescriptorPoolSize descriptor_pool_size
+            std::lock_guard alloc_lock{ m_allocator_mutex };
+            if (!*m_descriptor_set || m_instance_epoch != m_gpu_epoch)
             {
-                .type{ vk::DescriptorType::eCombinedImageSampler },
-                .descriptorCount{ 1 }
-            };
-            vk::DescriptorPoolCreateInfo descriptor_pool_info
-            {
-                .flags{ vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet },
-                .maxSets{ 1 },
-                .poolSizeCount{ 1 },
-                .pPoolSizes = &descriptor_pool_size
-            };
-            m_descriptor_pool = vk::raii::DescriptorPool{ m_engine->device_get(), descriptor_pool_info };
-            vulkan_name(m_engine->device_get(), *m_descriptor_pool, [&] { return m_name + ".descriptor-pool"; });
-
-            std::vector<vk::DescriptorSetLayout> descriptor_set_layout( 1, *m_texture_descriptor_set_layout.interface_get() );
-            vk::DescriptorSetAllocateInfo descriptor_set_info
-            {
-                .descriptorPool{ m_descriptor_pool },
-                .descriptorSetCount{ static_cast<std::uint32_t>(descriptor_set_layout.size()) },
-                .pSetLayouts{ descriptor_set_layout.data() }
-            };
-            m_descriptor_set = std::move(m_engine->device_get().allocateDescriptorSets(descriptor_set_info)[0]);
-            vulkan_name(m_engine->device_get(), *m_descriptor_set, [&] { return m_name + ".descriptor-set"; });
+                std::vector<vk::DescriptorSetLayout> descriptor_set_layout( 1, *m_texture_descriptor_set_layout.interface_get() );
+                bool allocated{};
+                for (auto pool_it{ m_descriptor_pools.rbegin() }; pool_it != m_descriptor_pools.rend(); ++pool_it)
+                {
+                    vk::DescriptorSetAllocateInfo descriptor_set_info
+                    {
+                        .descriptorPool{ *pool_it },
+                        .descriptorSetCount{ static_cast<std::uint32_t>(descriptor_set_layout.size()) },
+                        .pSetLayouts{ descriptor_set_layout.data() }
+                    };
+                    try
+                    {
+                        m_descriptor_set = std::move(m_engine->device_get().allocateDescriptorSets(descriptor_set_info)[0]);
+                        allocated = true;
+                        break;
+                    }
+                    catch (const vk::OutOfPoolMemoryError&) {}
+                    catch (const vk::FragmentedPoolError&) {}
+                }
+                if (!allocated)
+                {
+                    vk::DescriptorPoolSize descriptor_pool_size
+                    {
+                        .type{ vk::DescriptorType::eCombinedImageSampler },
+                        .descriptorCount{ descriptor_pool_sets }
+                    };
+                    vk::DescriptorPoolCreateInfo descriptor_pool_info
+                    {
+                        .flags{ vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet },
+                        .maxSets{ descriptor_pool_sets },
+                        .poolSizeCount{ 1 },
+                        .pPoolSizes = &descriptor_pool_size
+                    };
+                    m_descriptor_pools.emplace_back(m_engine->device_get(), descriptor_pool_info);
+                    vulkan_name(m_engine->device_get(), *m_descriptor_pools.back(),
+                        [&] { return "rect.shared.descriptor-pool." + std::to_string(m_descriptor_pools.size() - 1); });
+                    vk::DescriptorSetAllocateInfo descriptor_set_info
+                    {
+                        .descriptorPool{ m_descriptor_pools.back() },
+                        .descriptorSetCount{ static_cast<std::uint32_t>(descriptor_set_layout.size()) },
+                        .pSetLayouts{ descriptor_set_layout.data() }
+                    };
+                    m_descriptor_set = std::move(m_engine->device_get().allocateDescriptorSets(descriptor_set_info)[0]);
+                }
+                vulkan_name(m_engine->device_get(), *m_descriptor_set, [&] { return m_name + ".descriptor-set"; });
+            }
 
             vk::DescriptorImageInfo descriptor_image_info
             {
@@ -476,34 +596,38 @@ namespace lgo
         m_engine->device_lost();
     }
 
+    auto rect_primitive_t::flush_vertex_if_dirty() -> void
+    {
+        std::unique_lock lock{ m_mutex };
+        if (!m_vertex_dirty) return;
+        upload_vertex_data();
+    }
+
     auto rect_primitive_t::set_pos(pos_2D pos) -> void
     {
-        auto gpu_guard{ m_engine->gpu_lock() };
         std::unique_lock lock{ m_mutex };
+        if (m_pos == pos) return;
         m_texture_pos = m_texture_pos + (pos - m_pos);
         m_pos = pos;
-        m_engine->flush();
-        upload_vertex_data();
+        m_vertex_dirty = true;
         return;
     }
 
     auto rect_primitive_t::set_size(size_2D size) -> void
     {
-        auto gpu_guard{ m_engine->gpu_lock() };
         std::unique_lock lock{ m_mutex };
+        if (m_size == size) return;
         m_size = size;
-        m_engine->flush();
-        upload_vertex_data();
+        m_vertex_dirty = true;
         return;
     }
 
     auto rect_primitive_t::set_color(color_t color) -> void
     {
-        auto gpu_guard{ m_engine->gpu_lock() };
         std::unique_lock lock{ m_mutex };
+        if (m_color == color) return;
         m_color = color;
-        m_engine->flush();
-        upload_vertex_data();
+        m_vertex_dirty = true;
         return;
     }
 
@@ -567,6 +691,7 @@ namespace lgo
 
     auto rect_primitive_t::render(vk::raii::CommandBuffer& command_buffer) -> void
     {
+        if (!m_gpu_ready || !m_engine) return;
         std::unique_lock lock{ m_mutex };
 
         // GUI coordinates are logical pixels; Vulkan scissors use framebuffer pixels.
@@ -596,6 +721,7 @@ namespace lgo
         };
         if (m_texture_enable)
         {
+            if (!*m_descriptor_set) return;
             command_buffer.bindDescriptorSets
             (
                 vk::PipelineBindPoint::eGraphics,
@@ -608,7 +734,18 @@ namespace lgo
 
         command_buffer.setScissor(0, scissor_rect);
 
-        command_buffer.bindVertexBuffers(0, *m_vertex_buffer.interface_get(), { 0 });
+        vk::Buffer slab_buffer{};
+        vk::DeviceSize slab_offset{};
+        {
+            std::lock_guard alloc_lock{ m_allocator_mutex };
+            if (m_instance_epoch != m_gpu_epoch || m_slab_index >= m_vertex_slabs.size())
+            {
+                return;
+            }
+            slab_buffer = *m_vertex_slabs[m_slab_index].buffer.interface_get();
+            slab_offset = static_cast<vk::DeviceSize>(m_slab_slot) * vertex_slot_stride;
+        }
+        command_buffer.bindVertexBuffers(0, slab_buffer, slab_offset);
         command_buffer.draw(4, 1, 0, 0);
         return;
     }

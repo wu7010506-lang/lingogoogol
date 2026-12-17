@@ -11,6 +11,11 @@ export namespace lgo
         std::ios_base::eofbit
     };
 
+    auto utf8_path(std::string_view utf8) -> std::filesystem::path;
+    auto path_utf8(const std::filesystem::path& path) -> std::string;
+    auto path_generic_utf8(const std::filesystem::path& path) -> std::string;
+    auto is_reparse_or_symlink(const std::filesystem::path& path, std::error_code& ec) -> bool;
+
     auto create_ofstream(const std::string& path, std::ios_base::openmode mode) -> std::ofstream;
     auto create_ofstream_destroy(const std::string& path) -> std::ofstream;
     auto create_ofstream_preserve(const std::string& path) -> std::ofstream;

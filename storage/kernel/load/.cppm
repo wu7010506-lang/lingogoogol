@@ -73,7 +73,22 @@ import storage.google;
 
 export
 {
+    struct download_io_error_t : std::runtime_error
+    {
+        using std::runtime_error::runtime_error;
+    };
+
     constexpr std::size_t transfer_slot_count{64};
+    constexpr std::uint64_t download_prefetch_window{4};
+    constexpr std::uint64_t drive_write_quota_units{ 50 };
+    constexpr std::uint64_t drive_read_quota_units{ 5 };
+
+    enum class upload_write_mode_t
+    {
+        legacy_patch,
+        generated_post
+    };
+
     struct load_state_t;
     struct load_task_t;
     struct upload_task_t;
@@ -86,6 +101,127 @@ export
     struct download_chunk_t;
     struct directory_task_t;
 
+    class payload_budget_t : public std::enable_shared_from_this<payload_budget_t>
+    {
+        std::size_t m_capacity{ 64ULL * 1024 * 1024 };
+        std::size_t m_used{};
+        std::size_t m_peak{};
+        mutable std::mutex m_mutex{};
+        std::condition_variable m_cv{};
+        auto release_bytes(std::size_t bytes) noexcept -> void;
+      public:
+        class lease_t
+        {
+            payload_budget_t* m_raw{};
+            std::shared_ptr<payload_budget_t> m_keepalive{};
+            std::size_t m_bytes{};
+            friend class payload_budget_t;
+            lease_t(payload_budget_t* raw, std::shared_ptr<payload_budget_t> keepalive, std::size_t bytes) noexcept;
+          public:
+            lease_t() = default;
+            lease_t(const lease_t&) = delete;
+            auto operator=(const lease_t&) -> lease_t& = delete;
+            lease_t(lease_t&& other) noexcept;
+            auto operator=(lease_t&& other) noexcept -> lease_t&;
+            ~lease_t();
+            explicit operator bool() const noexcept { return m_raw != nullptr; }
+            auto bytes() const noexcept -> std::size_t { return m_bytes; }
+            auto release() noexcept -> void;
+        };
+
+        explicit payload_budget_t(std::size_t capacity_bytes = 128ULL * 1024 * 1024);
+        auto try_acquire(std::size_t bytes) -> std::optional<lease_t>;
+        auto try_acquire_reserved(std::size_t bytes, bool allow_head_reserve) -> std::optional<lease_t>;
+        auto acquire(std::size_t bytes, const std::atomic_bool* cancel = nullptr,
+                     std::stop_token stop = {}, const std::atomic_bool* paused = nullptr,
+                     const std::atomic_bool* failed_paused = nullptr) -> std::optional<lease_t>;
+        auto notify_all() noexcept -> void;
+        auto used() const -> std::size_t;
+        auto peak() const -> std::size_t;
+        auto capacity() const -> std::size_t;
+    };
+
+    struct upload_prefetch_job_t
+    {
+        std::string chunk_id;
+        std::string path_local;
+        std::uint64_t offset{};
+        std::uint64_t batch_size{};
+        std::vector<std::string> content_ids;
+        std::string chunk_owner;
+        bool content_zstd{};
+        std::shared_ptr<request_control_t> control;
+    };
+
+    struct prepared_upload_chunk_t
+    {
+        std::vector<blob_str_opt_t> blobs;
+        payload_budget_t::lease_t lease;
+        std::string error;
+    };
+
+    class upload_prefetch_pool_t
+    {
+        struct implementation_t;
+        std::unique_ptr<implementation_t> m_impl;
+      public:
+        explicit upload_prefetch_pool_t(std::shared_ptr<payload_budget_t> budget, std::size_t worker_count = 4);
+        ~upload_prefetch_pool_t();
+        auto submit(upload_prefetch_job_t job) -> bool;
+        auto is_ready(const std::string& chunk_id) const -> bool;
+        auto has_job(const std::string& chunk_id) const -> bool;
+        auto try_take(const std::string& chunk_id) -> std::optional<prepared_upload_chunk_t>;
+        auto cancel_owner(const std::shared_ptr<request_control_t>& control) -> void;
+        auto in_flight_or_ready_count() const -> std::size_t;
+    };
+
+    struct download_write_event_t
+    {
+        std::size_t file_index{};
+        std::uint64_t generation{1};
+        std::uint64_t next_filesystem_progress{};
+        std::uint64_t bytes_written{};
+        std::uint64_t total_written{};
+        std::string prefix_sha256;
+        std::string error;
+        bool is_io_error{};
+    };
+
+    class download_writer_t
+    {
+        struct implementation_t;
+        std::unique_ptr<implementation_t> m_impl;
+      public:
+        explicit download_writer_t(std::shared_ptr<payload_budget_t> budget = nullptr);
+        ~download_writer_t();
+        auto enqueue_chunk(std::size_t file_index, std::uint64_t generation, std::size_t chunk_index,
+                           std::string path_local, std::uint64_t base_written,
+                           std::string expected_prefix_sha256, std::uint64_t base_filesystem_progress,
+                           bool flush_on_write, std::vector<std::string> raw_part_bodies,
+                           payload_budget_t::lease_t lease = {}) -> void;
+        auto enqueue_decoded_chunk(std::size_t file_index, std::uint64_t generation, std::size_t chunk_index,
+                                   std::string path_local, std::uint64_t base_written,
+                                   std::string expected_prefix_sha256, std::uint64_t base_filesystem_progress,
+                                   bool flush_on_write, std::vector<std::string> decoded_parts,
+                                   payload_budget_t::lease_t lease = {}) -> void;
+        auto reset_file(std::size_t file_index, std::uint64_t new_generation,
+                        std::uint64_t base_written, std::string expected_prefix_sha256,
+                        std::uint64_t base_filesystem_progress) -> void;
+        auto poll_events() -> std::vector<download_write_event_t>;
+        auto close_file(std::size_t file_index) -> void;
+        auto close_file_async(std::size_t file_index) -> void;
+        auto close_all_handles() -> void;
+        auto close_all_handles_async() -> void;
+        auto wait_idle() -> void;
+        auto has_pending_work() const -> bool;
+    };
+
+    struct download_dest_registry_t
+    {
+        mutable std::mutex mutex{};
+        std::map<std::string, std::weak_ptr<load_task_t>> entries{};
+    };
+
     struct storage_session_t {
         std::shared_ptr<google_account_t> account;
         std::shared_ptr<google_oauth_user_t> oauth;
@@ -96,23 +232,49 @@ export
         std::string storage_id;
         std::string root_path;
         std::string root;
-        bool clearing{};
+        std::atomic_bool clearing{false};
         // A space owns identities, while queues remain shared per service account.
         std::string root_account;
         std::map<std::string,std::shared_ptr<google_account_t>> accounts;
+        mutable std::mutex queue_mutex;
         std::map<std::string,std::shared_ptr<blob_queue_t>> queues;
+        std::map<std::string,std::shared_ptr<blob_queue_t>> legacy_queues;
         mutable std::mutex routing_mutex;
         std::map<std::string,std::string> owners, kinds;
         std::map<std::string,std::uint64_t> project_units, account_units;
+        auto queue_for(const std::string& addr, bool use_generated) const -> std::shared_ptr<blob_queue_t>
+        {
+            std::lock_guard lock{queue_mutex};
+            const auto& pool_map = (!use_generated && !legacy_queues.empty()) ? legacy_queues : queues;
+            const auto it = pool_map.find(addr);
+            return it == pool_map.end() ? nullptr : it->second;
+        }
+        auto primary_queue() const -> std::shared_ptr<blob_queue_t>
+        {
+            std::lock_guard lock{queue_mutex};
+            return queue;
+        }
+        auto snapshot_queues(std::vector<std::shared_ptr<blob_queue_t>>& gen_out,
+                             std::vector<std::shared_ptr<blob_queue_t>>& leg_out) const -> void
+        {
+            std::lock_guard lock{queue_mutex};
+            gen_out.clear();
+            gen_out.reserve(queues.size());
+            for (const auto& [addr, q] : queues) gen_out.push_back(q);
+            leg_out.clear();
+            leg_out.reserve(legacy_queues.size());
+            for (const auto& [addr, q] : legacy_queues) leg_out.push_back(q);
+        }
         auto remember(const std::string& id, const std::string& owner, std::string kind = {}) -> void;
         auto owner(const std::string& id) const -> std::string;
         auto kind(const std::string& id) const -> std::string;
         auto bind(curl_easy_t& request, const std::string& id) const -> void;
         auto observe(const std::string& id, const nlohmann::json& name,
                      const nlohmann::json& content = nullptr) -> void;
-        auto choose(std::uint64_t units) -> std::string;
+        auto choose(std::uint64_t units, const google_rate_limiter_t* limiter = nullptr) -> std::string;
         auto routing() const -> nlohmann::json;
         auto restore_routing(const nlohmann::json& saved) -> void;
+        auto forget(const std::vector<std::string>& ids) -> void;
     };
 
     struct load_state_t
@@ -131,10 +293,22 @@ export
         // cancelled requests and asynchronous preparation/publication.
         std::list<std::shared_ptr<load_task_t>> m_finished_tasks{};
         std::map<CURL*, std::function<void(std::unique_ptr<curl_easy_t>&)>> m_end{};
+        struct end_lease_t
+        {
+            payload_budget_t::lease_t lease;
+            std::shared_ptr<request_control_t> control;
+            std::size_t lease_bytes{};
+            std::function<void()> on_pause_release{};
+            std::function<bool()> on_unpark_acquire{};
+        };
+        std::map<CURL*, end_lease_t> m_end_leases{};
         struct parked_request_t
         {
             std::unique_ptr<curl_easy_t> request;
             std::function<void(std::unique_ptr<curl_easy_t>&)> complete;
+            std::size_t lease_bytes{};
+            std::function<void()> release_lease{};
+            std::function<bool()> acquire_lease{};
         };
         // Logical requests and callbacks remain; no curl handles or pool slots.
         std::deque<parked_request_t> m_parked;
@@ -142,6 +316,8 @@ export
         {
             std::shared_ptr<request_control_t> control;
             std::function<void(curl_multi_worker_t&, curl_easy_t&&)> submit;
+            std::function<void()> release_lease{};
+            std::function<bool()> acquire_lease{};
         };
         std::deque<pending_part_t> m_pending_parts;
         std::shared_ptr<lgo::divy_soft_t> m_progress_column{};
@@ -150,6 +326,12 @@ export
         //Invoked on the GUI thread after publication succeeds.
         std::function<void(const std::string&)> m_on_upload_linked{};
         std::function<void(const directory_task_t&)> m_on_directory_changed;
+        // Budget outlives prefetch pool so lease cleanup stays valid during teardown.
+        std::shared_ptr<payload_budget_t> m_payload_budget{ std::make_shared<payload_budget_t>() };
+        std::shared_ptr<upload_prefetch_pool_t> m_upload_prefetch{ std::make_shared<upload_prefetch_pool_t>(m_payload_budget, 4) };
+        std::shared_ptr<download_dest_registry_t> m_dest_registry{ std::make_shared<download_dest_registry_t>() };
+        std::atomic_uint64_t m_upload_raw_bytes{};
+        std::atomic_uint64_t m_download_raw_bytes{};
     };
     
     enum class task_result_t { active, cancelling, completed, cancelled, failed, signed_out };
@@ -173,6 +355,8 @@ export
         bool m_dismissed{};
         bool m_row_removed{};
         bool m_preparation_failed{};
+        bool m_prep_queued{};
+        bool m_has_row{};
         std::function<void()> m_retry_prepare;
         auto pause(bool value) -> void
         {
@@ -186,11 +370,16 @@ export
                 if (value && changed)
                     m_journal->set("paused_text", m_paused_text);
                 m_journal->set("user_paused", value);
+                if (value) m_journal->flush();
             }
             m_control->pause(value);
+            on_pause_state(value);
+            if (value && m_state && m_state->m_upload_prefetch)
+                m_state->m_upload_prefetch->cancel_owner(m_control);
             if (changed && m_progress_text && !m_control->paused && !m_control->cancelled)
                 m_progress_text->set_text(value ? "已暫停：" + m_paused_text : m_paused_text, false);
         }
+        virtual auto on_pause_state(bool) -> void {}
         std::shared_ptr<lgo::progress_bar_t> m_progress_bar;
         std::shared_ptr<progress_button_t> m_confirm_button;
         std::shared_ptr<progress_button_t> m_pause_button;
@@ -259,6 +448,7 @@ export
         std::vector<upload_chunk_t> m_chunk_arr{};
         //Also required for empty files, whose chunk counters are always zero.
         bool m_load_end{ false };
+        bool m_retired{ false };
         std::vector<upload_page_t> m_pages;
     };
 
@@ -274,24 +464,39 @@ export
         std::vector<bool> m_entity_load_end{};
         //An empty folder still needs a successful metadata response.
         bool m_load_end{ false };
+        bool m_retired{ false };
         std::vector<upload_page_t> m_pages;
+    };
+
+    inline constexpr std::size_t upload_entity_window{ 32 };
+    inline constexpr std::size_t upload_alloc_concurrency{ 8 };
+
+    struct upload_alloc_result_t
+    {
+        enum class kind_t { chunk, file_page, folder_page };
+        kind_t kind{};
+        std::size_t entity_index{};
+        std::uint64_t generation{};
+        std::uint64_t expected_cover_progress{};
+        std::string expected_next_id{};
+        std::string chunk_id;
+        std::vector<std::string> content_ids;
+        std::uint64_t batch_size{};
+        std::string page_next_id;
+        std::string error;
     };
 
     //`upload_task_t` has `upload_folder_t` as a member, so it must be defined after `upload_folder_t`.
     struct upload_task_t: public load_task_t
     {
         bool m_content_zstd{};
-        ~upload_task_t() override
-        {
-            // Preparation captures this task and writes its containers. Join before member destruction.
-            m_control->cancel();
-            if (m_prepared.valid()) m_prepared.wait();
-            if (m_allocation.valid()) m_allocation.wait();
-        }
+        bool m_is_batch{};
+        bool m_link_failed{};
+        upload_write_mode_t m_write_mode{ upload_write_mode_t::legacy_patch };
+        std::vector<std::string> m_batch_paths{};
+        std::vector<std::size_t> m_top_level_indices{};
         std::string m_name{};
         std::future<void> m_prepared{};
-        // Queue refill may wait on Google. Reserve IDs off the GUI thread.
-        std::future<void> m_allocation{};
         std::uint64_t m_size{ 0 };
         //The total size in bytes of chunks that has finished transferring to the cloud.
         std::uint64_t m_progress{ 0 };
@@ -300,10 +505,54 @@ export
         std::shared_future<void> m_linked{};
         //The root entity is at `m_entity.begin()`.
         std::vector<std::shared_ptr<upload_entity_t>> m_entity_arr{};
-        //The first entity that need to send more requests.
-        //Every entities preceding it finished beginning requests.
+        //Contiguous prefix of entities whose requests have all been dispatched.
         std::vector<std::shared_ptr<upload_entity_t>>::iterator m_begin_progress{};
+        //Contiguous prefix of entities whose requests have all completed.
         std::vector<std::shared_ptr<upload_entity_t>>::iterator m_end_progress{};
+        //In-memory multi-entity sliding window scheduler and async allocation state.
+        std::size_t m_scan_index{};
+        bool m_scheduler_initialized{};
+        std::vector<std::size_t> m_active_entities;
+        std::size_t m_dispatch_cursor{};
+        std::uint64_t m_alloc_generation{};
+        std::map<std::size_t, std::pair<std::string, std::string>> m_prepared_page_next;
+        mutable std::mutex m_alloc_mutex;
+        std::condition_variable m_alloc_cv;
+        std::size_t m_alloc_inflight{};
+        std::set<std::size_t> m_alloc_entities_inflight;
+        std::deque<upload_alloc_result_t> m_alloc_ready;
+        std::vector<std::future<void>> m_alloc_futures;
+
+        auto has_pending_allocations() const -> bool
+        {
+            std::lock_guard lock{ m_alloc_mutex };
+            return m_alloc_inflight > 0;
+        }
+        auto wait_allocations() -> void
+        {
+            std::unique_lock lock{ m_alloc_mutex };
+            m_alloc_cv.wait(lock, [this] { return m_alloc_inflight == 0; });
+        }
+        auto reset_scheduler_state() -> void
+        {
+            ++m_alloc_generation;
+            m_scheduler_initialized = false;
+            m_scan_index = 0;
+            m_active_entities.clear();
+            m_dispatch_cursor = 0;
+            m_prepared_page_next.clear();
+            std::lock_guard lock{ m_alloc_mutex };
+            m_alloc_ready.clear();
+        }
+        ~upload_task_t() override
+        {
+            // Preparation and allocation workers capture this task; join before member destruction.
+            m_control->cancel();
+            if (m_prepared.valid()) m_prepared.wait();
+            wait_allocations();
+            for (auto& f : m_alloc_futures)
+                if (f.valid()) f.wait();
+        }
     };
 
     // Split only newly submitted task batches; existing worker objects are immutable.
@@ -371,6 +620,9 @@ export
         std::string m_source_id{};
         std::uint64_t m_size{};
         std::uint64_t m_written{};
+        std::string m_prefix_sha256{};
+        storage_sha256_t m_prefix_hasher{};
+        bool m_prefix_verified{ false };
         //`m_idle` means this file can send more requests for now.
         //If `m_idle` is false, the file must wait for a response from the server before it can send more requests.
         //Specifically, m_idle does not mean that the file is not running tranfers.
@@ -395,6 +647,7 @@ export
         //We can't use an iterator for this variable because this file may still be loading,
         // and `m_chunk_arr` may be modified, invalidating the iterator.
         std::uint64_t m_filesystem_progress{ 0 };
+        std::uint64_t m_writer_generation{ 1 };
         std::vector<download_chunk_t> m_chunk_arr{};
         //`m_next_id` equal to `"null"` indicates that chunk loading has completed.
         std::string m_next_id{};
@@ -402,14 +655,32 @@ export
 
     struct download_task_t: public load_task_t
     {
+        std::shared_ptr<download_dest_registry_t> m_dest_registry{};
+        std::string m_dest_lock_key{};
         ~download_task_t() override
         {
+            m_control->cancel();
             if (m_prepared.valid()) m_prepared.wait();
+            m_writer.reset();
+            if (m_dest_registry && !m_dest_lock_key.empty())
+            {
+                std::lock_guard lock{ m_dest_registry->mutex };
+                m_dest_registry->entries.erase(m_dest_lock_key);
+                m_dest_lock_key.clear();
+            }
+        }
+        auto on_pause_state(bool paused) -> void override
+        {
+            if (paused && m_writer) m_writer->close_all_handles_async();
         }
         std::string m_name{};
         std::string m_pos{};
         // Failed tasks remain visible; outstanding responses are drained without writes.
         std::string m_error{};
+        bool m_io_paused{};
+        std::deque<std::pair<std::unique_ptr<curl_easy_t>,
+                             std::function<void(std::unique_ptr<curl_easy_t>&)>>> m_deferred_callbacks{};
+        std::shared_ptr<download_writer_t> m_writer{};
         std::future<void> m_prepared{};
         std::uint64_t m_size{ 0 };
         //The total size in bytes of chunks that has finished writing to local filesystem.
@@ -469,6 +740,14 @@ export
         nlohmann::json content = nlohmann::json::array()
     )
     -> std::string;
+    auto folder_add_many
+    (
+        google_easy_t& easy,
+        std::string pos,
+        const std::vector<nlohmann::json>& entities,
+        storage_session_t* session = nullptr
+    )
+    -> void;
     auto folder_add
     (
         google_easy_t& easy,
@@ -479,9 +758,11 @@ export
     -> void;
 
     auto folder_root_create(google_easy_t& easy) -> std::string;
-    auto task_owner(load_task_t& task, const std::string& key, std::uint64_t units = 100) -> std::string;
+    auto task_owner(load_task_t& task, const std::string& key,
+                    std::uint64_t units = drive_write_quota_units) -> std::string;
     auto task_reserve(load_task_t& task, const std::string& key, std::size_t count = 1,
-                      std::string owner = {}, std::string kind = {}) -> std::vector<std::string>;
+                      std::string owner = {}, std::string kind = {},
+                      std::string owner_field_key = {}) -> std::vector<std::string>;
     auto transfer_begin(load_state_t* state, curl_multi_worker_t& multi, curl_easy_t&& easy, blob_queue_t* blob_queue) -> bool;
     auto transfer_end(load_state_t* state, std::unique_ptr<curl_easy_t>& easy) -> void;
 
@@ -491,7 +772,8 @@ export
         curl_multi_worker_t& multi,
         curl_easy_t&& easy,
         blob_queue_t* blob_queue,
-        upload_file_t* file
+        upload_file_t* file,
+        std::string prepared_next_id = {}
     )
     -> void;
     auto upload_file_load_end
@@ -516,7 +798,8 @@ export
         curl_multi_worker_t& multi,
         curl_easy_t&& easy,
         blob_queue_t* blob_queue,
-        upload_file_t* file
+        upload_file_t* file,
+        std::size_t chunk_index = (std::numeric_limits<std::size_t>::max)()
     )
     -> void;
     auto upload_chunk_transfer_end(std::unique_ptr<curl_easy_t>&, upload_file_t* file, std::size_t chunk_i) -> void;
@@ -525,7 +808,8 @@ export
         curl_multi_worker_t& multi,
         curl_easy_t&& easy,
         blob_queue_t* blob_queue,
-        upload_folder_t* folder
+        upload_folder_t* folder,
+        std::string prepared_next_id = {}
     )
     -> void;
     auto upload_folder_load_end
@@ -560,19 +844,36 @@ export
         std::size_t i_begin
     )
     -> void;
-    auto download_chunk_transfer_begin(curl_multi_worker_t& multi, curl_easy_t&& easy, download_chunk_t& chunk) -> void;
-    auto download_chunk_transfer_end(std::unique_ptr<curl_easy_t>& easy, download_file_t* file, std::size_t chunk_i) -> void;
-    auto upload_progress_save(upload_entity_t& entity) -> void;
+    auto download_chunk_transfer_begin(curl_multi_worker_t& multi, curl_easy_t&& easy, download_chunk_t& chunk) -> bool;
+    auto download_chunk_transfer_end(std::unique_ptr<curl_easy_t>& easy, download_file_t* file, std::size_t chunk_i,
+                                     std::shared_ptr<payload_budget_t::lease_t> lease = nullptr) -> void;
+    auto download_retry_files(download_task_t& task) -> void;
+    auto normalize_destination_key(const std::filesystem::path& path) -> std::string;
+    auto destinations_overlap(std::string_view a, std::string_view b) -> bool;
+    auto acquire_download_destination(load_state_t& state, const std::string& path_utf8,
+                                    const std::shared_ptr<load_task_t>& owner) -> std::optional<std::string>;
+    auto release_download_destination(download_task_t& task) -> void;
+    auto upload_progress_save(upload_entity_t& entity, bool immediate = false) -> void;
     auto upload_progress_restore(upload_entity_t& entity) -> void;
     auto upload_progress_ready(upload_task_t& task) -> void;
     auto upload_finished(const upload_entity_t& entity) -> bool;
-    auto download_progress_save(download_file_t& file) -> void;
+    auto upload_retire_chunk_after_transfer(upload_file_t& file, std::size_t chunk_index) -> bool;
+    auto upload_retire_chunk_after_load(upload_file_t& file, std::size_t chunk_index) -> bool;
+    auto upload_retire_chunks_after_load(upload_file_t& file, std::size_t begin_index, std::size_t count) -> bool;
+    auto upload_retire_finished_file(upload_file_t& file) -> bool;
+    auto upload_retire_finished_folder(upload_folder_t& folder) -> bool;
+    auto download_progress_save(download_file_t& file, bool immediate = true) -> void;
     auto download_progress_restore(download_file_t& file) -> bool;
     auto download_manifest_restore(google_easy_t& easy, download_task_t& task) -> bool;
     auto download_manifest_save(download_task_t& task) -> void;
     auto download_write_ready(download_file_t& file) -> void;
+    auto download_writer_poll(download_task_t& task) -> void;
+    auto load_pipeline_poll(load_state_t* state) -> void;
     auto download_complete(download_file_t& file) -> void;
-    auto task_progress_save(load_task_t& task) -> void;
+    auto download_fail(download_task_t& task, const std::exception& error) -> void;
+    auto download_on_end(download_task_t& task, CURL* key,
+        std::function<void(std::unique_ptr<curl_easy_t>&)> callback) -> void;
+    auto task_progress_save(load_task_t& task, bool immediate = false) -> void;
 
     constexpr std::uint64_t content_size_max{ 25000 };
     constexpr std::uint64_t content_size_max_base64{ 18750 };

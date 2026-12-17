@@ -13,8 +13,33 @@ import storage.google.oauth;
 
 namespace
 {
-    constexpr auto token_endpoint{ "https://oauth2.googleapis.com/token" };
+    constexpr auto default_token_endpoint{ "https://oauth2.googleapis.com/token" };
     std::atomic_int token_retry_limit{-1};
+    std::mutex test_hooks_mutex;
+    std::function<std::chrono::steady_clock::time_point()> test_clock_fn;
+    std::string test_token_endpoint;
+
+    auto current_token_endpoint() -> std::string
+    {
+        std::lock_guard lock{ test_hooks_mutex };
+        return test_token_endpoint.empty() ? std::string{ default_token_endpoint } : test_token_endpoint;
+    }
+
+    auto parse_safe_oauth_error(std::string_view body) -> std::string
+    {
+        static constexpr std::string_view known[]{
+            "invalid_grant", "invalid_client", "unauthorized_client",
+            "invalid_request", "unsupported_grant_type", "invalid_scope"};
+        if (body.size() > 65536) return {};
+        const auto data = nlohmann::json::parse(body, nullptr, false);
+        if (!data.is_object()) return {};
+        if (const auto err = data.find("error"); err != data.end() && err->is_string())
+        {
+            const auto& text = err->get_ref<const std::string&>();
+            if (std::ranges::find(known, text) != std::end(known)) return text;
+        }
+        return {};
+    }
 
     // Both signing and network I/O run on the OAuth worker, never under the
     // account mutex or while the GUI is constructing a Drive request.
@@ -22,8 +47,12 @@ namespace
     {
         std::string m_address;
         std::string m_key;
+        std::chrono::steady_clock::time_point m_grace_deadline{};
+        bool m_ever_succeeded{};
         unsigned m_retries{};
         std::string m_last_failure;
+        std::string m_oauth_error;
+        bool m_saw_invalid_grant{};
         std::chrono::steady_clock::time_point m_retry_at{};
         std::chrono::steady_clock::time_point m_attempt_started{};
     public:
@@ -31,40 +60,84 @@ namespace
         std::chrono::steady_clock::time_point expires_at{};
         std::chrono::steady_clock::time_point refresh_at{};
 
-        token_request_t(std::string address, std::string key)
-            : m_address{ std::move(address) }, m_key{ std::move(key) }
+        token_request_t(std::string address, std::string key,
+                        std::chrono::steady_clock::time_point grace_deadline = {},
+                        bool ever_succeeded = false)
+            : m_address{ std::move(address) }, m_key{ std::move(key) },
+              m_grace_deadline{ grace_deadline }, m_ever_succeeded{ ever_succeeded }
         {
             api_curl(curl_easy_setopt(interface_get(), CURLOPT_VERBOSE, 0L));
         }
         auto error_context() const -> std::string override
         {
-            return curl_easy_t::error_context() + " account=" + m_address;
+            return curl_easy_t::error_context() + " account=" + storage_digest(m_address).substr(0, 12);
+        }
+        auto failure_reason() const -> std::string override
+        {
+            auto msg = "OAuth token request failed (HTTP " + std::to_string(m_response_code) + ")";
+            if (!m_oauth_error.empty()) msg += " (" + m_oauth_error + ")";
+            return msg;
+        }
+        auto error_class() const -> http_error_class_t override
+        {
+            if (m_response_code == 400 && m_oauth_error == "invalid_grant" &&
+                !m_ever_succeeded && m_grace_deadline != std::chrono::steady_clock::time_point{} &&
+                google_account_t::clock_now() < m_grace_deadline)
+            {
+                return http_error_class_t::transient_server;
+            }
+            return curl_easy_t::error_class();
         }
         auto prepare() -> bool override
         {
-            if (std::chrono::steady_clock::now() < m_retry_at) return false;
+            const auto now_tp{ google_account_t::clock_now() };
+            if (now_tp < m_retry_at) return false;
+            if (m_saw_invalid_grant && !m_ever_succeeded && m_grace_deadline != std::chrono::steady_clock::time_point{} &&
+                m_retries > 0 && now_tp >= m_grace_deadline)
+            {
+                throw std::runtime_error{ "OAuth token request rejected (HTTP 400: invalid_grant, grace expired)." };
+            }
+            if (m_saw_invalid_grant && m_grace_deadline != std::chrono::steady_clock::time_point{} &&
+                !m_ever_succeeded && m_retries > 0)
+            {
+                const auto remaining = std::chrono::duration_cast<std::chrono::seconds>(m_grace_deadline - now_tp).count();
+                const auto timeout_s = std::clamp<long>(remaining, 5L, 300L);
+                api_curl(curl_easy_setopt(interface_get(), CURLOPT_TIMEOUT, timeout_s));
+            }
+            else
+            {
+                api_curl(curl_easy_setopt(interface_get(), CURLOPT_TIMEOUT, 300L));
+            }
+            const auto endpoint = current_token_endpoint();
             // Unlimited retries can outlive a JWT's one-hour validity. Sign
             // each attempt on this background worker instead of reusing it.
             const auto now{ std::time(nullptr) };
             const auto header{ base64url_encode(R"({"alg":"RS256","typ":"JWT"})") };
             const auto claims{ base64url_encode(nlohmann::json{
                 { "iss", m_address }, { "scope", "https://www.googleapis.com/auth/drive" },
-                { "aud", token_endpoint }, { "exp", now + 3600 }, { "iat", now }
+                { "aud", default_token_endpoint }, { "exp", now + 3600 }, { "iat", now }
             }.dump()) };
             auto assertion{ header + "." + claims };
             try { assertion += "." + base64url_encode(sha256withrsa(assertion, m_key)); }
             catch (...) { throw std::runtime_error{ "Could not sign the OAuth token request." }; }
-            host_set(token_endpoint);
+            host_set(endpoint);
             header_set("Content-Type", "application/x-www-form-urlencoded");
             // RFC 7523 uses the full grant-type URN; omitting "grant-type:"
             // makes the OAuth endpoint reject startup authentication with HTTP 400.
             method_post("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=" + assertion);
-            m_attempt_started = std::chrono::steady_clock::now();
+            m_attempt_started = google_account_t::clock_now();
             return true;
         }
         auto parse() -> void override
         {
-            if (!curl_easy_t::valid()) return;
+            if (!curl_easy_t::valid())
+            {
+                m_oauth_error = parse_safe_oauth_error(payload());
+                m_saw_invalid_grant = (m_response_code == 400 && m_oauth_error == "invalid_grant");
+                return;
+            }
+            m_oauth_error.clear();
+            m_saw_invalid_grant = false;
             // Do not expose token endpoint bodies in exceptions or logs.
             try
             {
@@ -77,8 +150,9 @@ namespace
                     throw std::invalid_argument{ "Invalid token lifetime." };
                 // Be conservative about time spent waiting for the response;
                 // receiving a delayed reply must not extend the token lifetime.
+                const auto now_tp = google_account_t::clock_now();
                 expires_at = m_attempt_started + std::chrono::seconds{ lifetime };
-                if (expires_at <= std::chrono::steady_clock::now())
+                if (expires_at <= now_tp)
                     throw std::invalid_argument{ "Token already expired." };
                 refresh_at = expires_at - std::chrono::seconds{ std::min<std::int64_t>(60, lifetime / 10) };
             }
@@ -89,20 +163,74 @@ namespace
             // Preserve the safe HTTP/transport summary before resume() rewinds
             // the attempt. Never copy token response bodies into this exception.
             m_last_failure = std::move(reason);
-            curl_easy_t::failed(m_last_failure);
+            resume();
         }
         auto resume() -> void override
         {
-            if (m_response_code >= 400 && m_response_code < 500)
-                throw std::runtime_error{ "OAuth token request rejected (HTTP " + std::to_string(m_response_code) + ")." };
+            const auto now_tp{ google_account_t::clock_now() };
+            const bool saw_invalid_grant{
+                m_response_code == 400 && m_oauth_error == "invalid_grant"
+            };
+            m_saw_invalid_grant = saw_invalid_grant;
+            const bool grace_eligible{
+                saw_invalid_grant && !m_ever_succeeded &&
+                m_grace_deadline != std::chrono::steady_clock::time_point{}
+            };
+            const auto server_retry_after{ retry_after() };
+            if (grace_eligible)
+            {
+                if (now_tp >= m_grace_deadline)
+                    throw std::runtime_error{ "OAuth token request rejected (HTTP 400: invalid_grant, grace expired)." };
+                const auto base_ms = std::chrono::milliseconds{ (1ULL << std::min<unsigned>(m_retries, 4u)) * 1000ULL };
+                thread_local std::mt19937_64 rng{ std::random_device{}() };
+                const auto jitter_max = static_cast<std::uint64_t>(base_ms.count() / 2);
+                const auto jitter_ms = jitter_max
+                    ? std::chrono::milliseconds{ std::uniform_int_distribution<std::uint64_t>{ 0, jitter_max }(rng) }
+                    : std::chrono::milliseconds{ 0 };
+                auto delay = std::min(base_ms + jitter_ms, std::chrono::milliseconds{ 15000 });
+                if (server_retry_after)
+                {
+                    const auto server_ms = std::chrono::duration_cast<std::chrono::milliseconds>(*server_retry_after);
+                    if (server_ms > delay) delay = server_ms;
+                }
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(m_grace_deadline - now_tp);
+                if (delay > remaining) delay = remaining;
+                if (m_retries < std::numeric_limits<unsigned>::max()) ++m_retries;
+                curl_easy_t::resume();
+                m_oauth_error.clear();
+                m_retry_at = now_tp + delay;
+                return;
+            }
+            if (m_response_code >= 400 && m_response_code < 500 && m_response_code != 429)
+            {
+                throw std::runtime_error{ "OAuth token request rejected (HTTP " + std::to_string(m_response_code) +
+                    (m_oauth_error.empty() ? "" : ": " + m_oauth_error) + ")." };
+            }
+            if (server_retry_after && *server_retry_after > std::chrono::seconds{ 300 })
+            {
+                throw std::runtime_error{ "OAuth token request throttled (Retry-After " +
+                    std::to_string(server_retry_after->count()) + "s exceeds budget)." };
+            }
             const auto limit = token_retry_limit.load(std::memory_order_relaxed);
             if (limit >= 0 && m_retries >= static_cast<unsigned>(limit))
                 throw std::runtime_error{ "OAuth token request failed after " + std::to_string(m_retries) +
                     " retries. Last failure: " + m_last_failure };
+            const auto base_ms = std::chrono::milliseconds{ (1ULL << std::min<unsigned>(m_retries, 5u)) * 1000ULL };
+            thread_local std::mt19937_64 rng{ std::random_device{}() };
+            const auto jitter_max = static_cast<std::uint64_t>(base_ms.count() / 2);
+            const auto jitter_ms = jitter_max
+                ? std::chrono::milliseconds{ std::uniform_int_distribution<std::uint64_t>{ 0, jitter_max }(rng) }
+                : std::chrono::milliseconds{ 0 };
+            auto delay = std::min(base_ms + jitter_ms, std::chrono::milliseconds{ 30000 });
+            if (server_retry_after)
+            {
+                const auto server_ms = std::chrono::duration_cast<std::chrono::milliseconds>(*server_retry_after);
+                if (server_ms > delay) delay = server_ms;
+            }
             if (m_retries < std::numeric_limits<unsigned>::max()) ++m_retries;
             curl_easy_t::resume();
-            m_retry_at = std::chrono::steady_clock::now() +
-                std::chrono::seconds{std::min(29u, m_retries) + 1};
+            m_oauth_error.clear();
+            m_retry_at = now_tp + delay;
         }
     };
 }
@@ -115,8 +243,11 @@ struct google_account_t::implementation_t
     std::string token;
     std::chrono::steady_clock::time_point expires_at{};
     std::chrono::steady_clock::time_point refresh_at{};
+    std::chrono::steady_clock::time_point grace_deadline{};
+    bool ever_succeeded{};
     bool refreshing{};
     bool stopped{};
+    bool force_appdata{};
     std::exception_ptr error;
     std::shared_ptr<google_oauth_user_t> oauth;
     std::shared_ptr<request_control_t> oauth_control{std::make_shared<request_control_t>()};
@@ -156,6 +287,25 @@ auto google_account_t::token_retry_limit_set(int limit) -> void
 {
     if (limit < -1) throw std::invalid_argument{"Invalid OAuth token retry limit."};
     token_retry_limit.store(limit, std::memory_order_relaxed);
+}
+auto google_account_t::clock_now() -> std::chrono::steady_clock::time_point
+{
+    std::function<std::chrono::steady_clock::time_point()> fn;
+    {
+        std::lock_guard lock{ test_hooks_mutex };
+        fn = test_clock_fn;
+    }
+    return fn ? fn() : std::chrono::steady_clock::now();
+}
+auto google_account_t::set_test_clock(std::function<std::chrono::steady_clock::time_point()> clock_fn) -> void
+{
+    std::lock_guard lock{ test_hooks_mutex };
+    test_clock_fn = std::move(clock_fn);
+}
+auto google_account_t::set_token_endpoint_for_test(std::string url) -> void
+{
+    std::lock_guard lock{ test_hooks_mutex };
+    test_token_endpoint = std::move(url);
 }
 google_account_t::google_account_t(std::string address, std::string_view key) : google_account_t{}
 {
@@ -211,6 +361,15 @@ auto google_account_t::update_oauth(std::shared_ptr<google_oauth_user_t> user) -
     if (previous.valid()) previous.wait();
 }
 
+auto google_account_t::set_new_key_grace(
+    std::chrono::steady_clock::time_point created_at, std::chrono::seconds window) -> void
+{
+    std::lock_guard lock{ m_impl->mutex };
+    if (m_impl->ever_succeeded || window <= std::chrono::seconds{ 0 }) return;
+    const auto deadline = created_at + window;
+    if (deadline > m_impl->grace_deadline) m_impl->grace_deadline = deadline;
+}
+
 auto google_account_t::try_token() -> std::optional<std::string>
 {
     std::unique_lock lock{ m_impl->mutex };
@@ -250,6 +409,8 @@ auto google_account_t::try_token() -> std::optional<std::string>
                 m_impl->token = response.token;
                 m_impl->expires_at = response.expires_at;
                 m_impl->refresh_at = response.refresh_at;
+                m_impl->ever_succeeded = true;
+                m_impl->grace_deadline = {};
                 m_impl->refreshing = false;
             }
         }
@@ -259,7 +420,7 @@ auto google_account_t::try_token() -> std::optional<std::string>
             m_impl->refreshing = false;
         }
     }
-    const auto now{ std::chrono::steady_clock::now() };
+    const auto now{ clock_now() };
     const bool usable{ !m_impl->token.empty() && now < m_impl->expires_at };
     // A failed proactive refresh does not discard a still-valid token. Once it
     // expires (or is rejected), surface the error instead of endlessly retrying.
@@ -269,7 +430,8 @@ auto google_account_t::try_token() -> std::optional<std::string>
         if (m_impl->address.empty() || m_impl->key.empty())
             throw std::runtime_error{ "Google account credentials are not configured." };
         if (!m_impl->worker) m_impl->worker = std::make_unique<curl_multi_worker_t>();
-        m_impl->worker->add(token_request_t{ m_impl->address, m_impl->key });
+        m_impl->worker->add(token_request_t{
+            m_impl->address, m_impl->key, m_impl->grace_deadline, m_impl->ever_succeeded });
         m_impl->refreshing = true;
     }
     if (usable) return m_impl->token;
@@ -278,9 +440,21 @@ auto google_account_t::try_token() -> std::optional<std::string>
 
 auto google_account_t::get_token() -> std::string
 {
+    return get_token({});
+}
+
+auto google_account_t::get_token(const std::shared_ptr<request_control_t>& control,
+                                 std::chrono::steady_clock::time_point deadline) -> std::string
+{
     while (true)
     {
+        if (control && control->cancelled) throw std::runtime_error{ "Task cancelled." };
         if (auto token{ try_token() }) return *token;
+        if (deadline != std::chrono::steady_clock::time_point{} && clock_now() >= deadline)
+        {
+            stop();
+            throw std::runtime_error{ "OAuth token acquisition timed out." };
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds{ 5 });
     }
 }
@@ -336,5 +510,11 @@ auto google_account_t::address() const -> std::string
 auto google_account_t::appdata() const -> bool
 {
     std::lock_guard lock{m_impl->mutex};
-    return m_impl->oauth != nullptr;
+    return m_impl->oauth != nullptr || m_impl->force_appdata;
+}
+
+auto google_account_t::set_appdata_for_test(bool enabled) -> void
+{
+    std::lock_guard lock{m_impl->mutex};
+    m_impl->force_appdata = enabled;
 }

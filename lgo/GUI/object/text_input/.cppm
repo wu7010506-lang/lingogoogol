@@ -52,6 +52,19 @@ export namespace lgo
                                      t_arg&&... arg);
 
         auto set_pos(pos_2D pos) -> void override;
+        auto set_size(size_2D size) -> void override
+        {
+            std::unique_lock lock{this->m_mutex};
+            t_text::set_size(size);
+            m_click_area.set_size(t_text::get_size());
+        }
+        auto set_text(std::string text, bool load_now = true) -> void
+        {
+            std::unique_lock lock{this->m_mutex};
+            t_text::set_text(std::move(text), load_now);
+            m_click_area.set_size(t_text::get_size());
+        }
+        auto focus() -> void { text_input_click_area_callback(); }
         virtual auto log(std::uint32_t tab_count) const -> void override;
 
         auto visit_children(const GUI_object_t::child_visitor_t& visit) -> void override
@@ -157,7 +170,7 @@ export namespace lgo
         {
             m_focus->exclusive(std::bind(&text_input_constraint_impl_t::text_input_on_focus_callback, this));
         }
-        t_text::set_frame_color(std_yellow);
+        t_text::set_frame_color(theme_accent_hover);
         if (!m_on_focus)
         {
             set_callback();
@@ -171,7 +184,7 @@ export namespace lgo
     {
         std::unique_lock lock{this->m_mutex};
         m_on_focus = false;
-        t_text::set_frame_color(std_white);
+        t_text::set_frame_color(theme_border);
         clear_callback();
         return;
     }

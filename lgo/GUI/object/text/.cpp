@@ -402,7 +402,7 @@ namespace lgo
         // The pool, queue and uploaded resources are shared with frame rendering
         // and device recovery; keep the guard until this command buffer is freed.
         auto gpu_guard{ m_engine->gpu_lock() };
-        vk::raii::CommandBuffer command_buffer{ m_engine->command_buffer_create() };
+        std::optional<vk::raii::CommandBuffer> command_buffer;
         m_glyph.resize(text_w.size());
         std::vector<font_face_t*> face_arr(text_w.size());
         for (std::size_t i{ 0 }; i < text_w.size(); ++i)
@@ -418,9 +418,10 @@ namespace lgo
             auto find_result{ face_loaded.find(text_w[i]) };
             if (find_result == face_loaded.end())
             {
+                if (!command_buffer) command_buffer.emplace(m_engine->command_buffer_create());
                 glyph_t glyph{};
                 glyph.m_font.init(text_w[i], face, index);
-                upload_glyph(glyph, m_engine, command_buffer);
+                upload_glyph(glyph, m_engine, *command_buffer);
                 glyph.m_index = m_font_heap_index;
                 ++m_font_heap_index;
                 m_glyph[i] = &face_loaded.emplace(text_w[i], std::move(glyph)).first->second;
@@ -430,17 +431,18 @@ namespace lgo
                 m_glyph[i] = &find_result->second;
             }
         }
-        //Submit and wait for glyph image uploads to finish before adding `rect_t` objects to `m_div`:
-        //if `m_div` is already shown, `m_div.add_object<rect_t>` immediately shows each `rect_t` and
-        //registers its `rect_primitive_t` with `m_engine`, which requires `m_image` to be in `eShaderReadOnlyOptimal`.
-        command_buffer.end();
-        const vk::SubmitInfo submit_info
+        // Only submit and wait when new glyphs needed GPU image staging/transition.
+        if (command_buffer)
         {
-            .commandBufferCount{ 1 },
-            .pCommandBuffers{ &*command_buffer }
-        };
-        m_engine->command_queue_get().submit(submit_info, nullptr);
-        m_engine->command_queue_get().waitIdle();
+            command_buffer->end();
+            const vk::SubmitInfo submit_info
+            {
+                .commandBufferCount{ 1 },
+                .pCommandBuffers{ &**command_buffer }
+            };
+            m_engine->command_queue_get().submit(submit_info, nullptr);
+            m_engine->command_queue_get().waitIdle();
+        }
 
         m_rect_id.resize(text_w.size());
         for (std::size_t i{ 0 }; i < text_w.size(); ++i)

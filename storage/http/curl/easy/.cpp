@@ -58,38 +58,91 @@ auto http_error_log_matches(long code) -> bool
     return http_log_codes.contains(code);
 }
 
+auto parse_retry_after_header(std::string_view value, std::chrono::system_clock::time_point now)
+    -> std::optional<std::chrono::seconds>
+{
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t' || value.front() == '\r' || value.front() == '\n'))
+        value.remove_prefix(1);
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t' || value.back() == '\r' || value.back() == '\n'))
+        value.remove_suffix(1);
+    if (value.empty()) return std::nullopt;
+
+    if (std::ranges::all_of(value, [](char c) { return c >= '0' && c <= '9'; }))
+    {
+        std::uint64_t seconds{};
+        const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), seconds);
+        if (ec != std::errc{} || ptr != value.data() + value.size()) return std::nullopt;
+        return std::chrono::seconds{ std::min<std::uint64_t>(seconds, 86400ULL) };
+    }
+
+    const std::string text{ value };
+    const auto parsed = curl_getdate(text.c_str(), nullptr);
+    if (parsed == static_cast<std::time_t>(-1)) return std::nullopt;
+    const auto target = std::chrono::system_clock::from_time_t(parsed);
+    if (target <= now) return std::chrono::seconds{ 0 };
+    const auto delta = std::chrono::duration_cast<std::chrono::seconds>(target - now);
+    return std::chrono::seconds{ std::min<std::int64_t>(delta.count(), 86400) };
+}
+
+auto sanitize_drive_path(std::string_view path) -> std::string
+{
+    constexpr std::string_view prefix{ "/drive/v3/files/" };
+    if (!path.starts_with(prefix)) return std::string{ path };
+    const auto rest = path.substr(prefix.size());
+    const auto end = rest.find_first_of("/?");
+    const auto id = rest.substr(0, end);
+    if (id.empty() || id == "generateIds") return std::string{ path };
+    const auto suffix = end == std::string_view::npos ? std::string_view{} : rest.substr(end);
+    return std::string{ prefix } + storage_digest(id).substr(0, 12) + std::string{ suffix };
+}
+
 auto log_http_error_exchange(long code, std::string_view request, std::string_view response,
                              std::string_view context) -> void
 {
     if (!http_error_log_matches(code)) return;
-    // One log write keeps a request and its response together across workers.
-    lgo::log_file("HTTP status exchange: " + std::format("{:%FT%T}", std::chrono::system_clock::now()) +
+    // Never log request/response bodies, query parameters, or credentials:
+    // emit only sanitized method/path summaries and byte lengths.
+    lgo::log_file("HTTP status summary: " + std::format("{:%FT%T}", std::chrono::system_clock::now()) +
         " status=" + std::to_string(code) + " " + std::string{context} +
-        "\n--- request ---\n" + redact_http_secrets(std::string{request}) +
-        "\n--- response ---\n" + redact_http_secrets(std::string{response}) +
-        "\n--- end HTTP status exchange ---\n");
+        " request=[" + redact_http_secrets(std::string{request}) + "]" +
+        " response=[" + redact_http_secrets(std::string{response}) + "]\n");
 }
 
 auto curl_easy_t::log_http_response() const -> void
 {
     if (!http_error_log_matches(m_response_code)) return;
-    std::string request{m_verb + " " + m_host + m_path};
-    bool first{true};
-    for (const auto& [name, value] : m_query)
-    {
-        request += (first ? "?" : "&") + name + "=" + value;
-        first = false;
-    }
-    request += " HTTP/1.1\r\n";
-    for (const auto& [name, value] : m_header) request += name + ": " + value + "\r\n";
-    request += "\r\n" + request_body();
-    std::string response{"HTTP " + std::to_string(m_response_code) + "\r\n"};
+    std::string request{ m_verb + " " + m_host + sanitize_drive_path(m_path) +
+        " (" + std::to_string(request_body().size()) + "B)" };
+    std::string response{ "HTTP " + std::to_string(m_response_code) +
+        " (" + std::to_string(m_write ? m_write->m_payload.size() : 0) + "B)" };
+    if (m_retry_after)
+        response += " retry-after=" + std::to_string(m_retry_after->count()) + "s";
+    log_http_error_exchange(m_response_code, request, response, error_context());
+}
+
+auto curl_easy_t::capture_response_metadata() -> void
+{
+    m_retry_after.reset();
+    m_http_version = 0;
+    m_num_connects = 0;
+    if (!m_interface) return;
+    curl_easy_getinfo(m_interface, CURLINFO_HTTP_VERSION, &m_http_version);
+    curl_easy_getinfo(m_interface, CURLINFO_NUM_CONNECTS, &m_num_connects);
     curl_header* header{};
-    while ((header = curl_easy_nextheader(m_interface, CURLH_HEADER, -1, header)))
-        response += std::string{header->name} + ": " + header->value + "\r\n";
-    response += "\r\n" + m_write->m_payload;
-    log_http_error_exchange(m_response_code, request, response,
-        error_context());
+    if (curl_easy_header(m_interface, "Retry-After", 0, CURLH_HEADER, -1, &header) == CURLHE_OK &&
+        header && header->value)
+    {
+        m_retry_after = parse_retry_after_header(header->value);
+    }
+    if (!m_retry_after)
+    {
+        curl_off_t retry_after_sec{};
+        if (curl_easy_getinfo(m_interface, CURLINFO_RETRY_AFTER, &retry_after_sec) == CURLE_OK &&
+            retry_after_sec > 0)
+        {
+            m_retry_after = std::chrono::seconds{ std::min<curl_off_t>(retry_after_sec, 86400) };
+        }
+    }
 }
 
 auto curl_easy_t::error_context() const -> std::string
@@ -130,21 +183,45 @@ auto curl_easy_t::configure_transport() -> void
     #endif
     api_curl(curl_easy_setopt(m_interface, CURLOPT_TIMEOUT, 300L));
     api_curl(curl_easy_setopt(m_interface, CURLOPT_CONNECTTIMEOUT, 100L));
+    const auto* version = curl_version_info(CURLVERSION_NOW);
+    if (version && (version->features & CURL_VERSION_HTTP2) != 0)
+    {
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_HTTP_VERSION,
+            static_cast<long>(CURL_HTTP_VERSION_2TLS)));
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_PIPEWAIT, 1L));
+    }
+    else
+    {
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_HTTP_VERSION,
+            static_cast<long>(CURL_HTTP_VERSION_1_1)));
+    }
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_TCP_KEEPALIVE, 1L));
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_TCP_KEEPIDLE, 30L));
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_TCP_KEEPINTVL, 15L));
     return;
 }
 
 curl_easy_t::curl_easy_t(curl_easy_t &&in)
     : m_account_context{std::move(in.m_account_context)}, m_control{std::move(in.m_control)},
-      m_journal{std::move(in.m_journal)}, m_suspended{in.m_suspended}, m_sync_multi{std::move(in.m_sync_multi)},
+      m_secondary_control{std::move(in.m_secondary_control)},
+      m_external_cancel{in.m_external_cancel},
+      m_journal{std::move(in.m_journal)}, m_suspended{in.m_suspended}, m_checkpoint_pending{in.m_checkpoint_pending},
+      m_park_on_failure{in.m_park_on_failure}, m_throw_on_pause{in.m_throw_on_pause},
+      m_socket_dispatch{std::move(in.m_socket_dispatch)},
+      m_sync_multi{std::move(in.m_sync_multi)},
       m_sync_pause_epoch{in.m_sync_pause_epoch}, m_verb{std::move(in.m_verb)},
       m_cache_key{std::move(in.m_cache_key)}, m_failures{in.m_failures}, m_epoch{in.m_epoch}, m_pause_epoch{in.m_pause_epoch},
-      m_retry_at{in.m_retry_at}, m_interface{in.m_interface}, m_host{std::move(in.m_host)},
+      m_retry_at{in.m_retry_at}, m_deadline{in.m_deadline}, m_interface{in.m_interface}, m_host{std::move(in.m_host)},
       m_path{std::move(in.m_path)}, m_query{std::move(in.m_query)}, m_header{std::move(in.m_header)},
       m_read{std::move(in.m_read)}, m_write{std::move(in.m_write)}, m_response_code{in.m_response_code},
+      m_http_version{in.m_http_version}, m_num_connects{in.m_num_connects},
+      m_curl_result{in.m_curl_result}, m_retry_after{in.m_retry_after},
       m_header_curl{in.m_header_curl}
 {
     in.m_interface = nullptr;
     in.m_header_curl = nullptr;
+    if (m_interface && m_control)
+        curl_easy_setopt(m_interface, CURLOPT_XFERINFODATA, this);
     return;
 }
 
@@ -154,7 +231,10 @@ auto curl_easy_t::operator=(curl_easy_t&& in) -> curl_easy_t&
     free();
     m_account_context = std::move(in.m_account_context);
     m_control = std::move(in.m_control);
+    m_secondary_control = std::move(in.m_secondary_control);
+    m_external_cancel = in.m_external_cancel;
     m_journal = std::move(in.m_journal);
+    m_socket_dispatch = std::move(in.m_socket_dispatch);
     m_sync_multi = std::move(in.m_sync_multi);
     m_sync_pause_epoch = in.m_sync_pause_epoch;
     m_verb = std::move(in.m_verb);
@@ -163,7 +243,11 @@ auto curl_easy_t::operator=(curl_easy_t&& in) -> curl_easy_t&
     m_epoch = in.m_epoch;
     m_pause_epoch = in.m_pause_epoch;
     m_suspended = in.m_suspended;
+    m_checkpoint_pending = in.m_checkpoint_pending;
+    m_park_on_failure = in.m_park_on_failure;
+    m_throw_on_pause = in.m_throw_on_pause;
     m_retry_at = in.m_retry_at;
+    m_deadline = in.m_deadline;
     m_interface = in.m_interface;
     m_path = std::move(in.m_path);
     m_host = std::move(in.m_host);
@@ -172,10 +256,16 @@ auto curl_easy_t::operator=(curl_easy_t&& in) -> curl_easy_t&
     m_read = std::move(in.m_read);
     m_write = std::move(in.m_write);
     m_response_code = in.m_response_code;
+    m_http_version = in.m_http_version;
+    m_num_connects = in.m_num_connects;
+    m_curl_result = in.m_curl_result;
+    m_retry_after = in.m_retry_after;
     m_header_curl = in.m_header_curl;
     
     in.m_interface = nullptr;
     in.m_header_curl = nullptr;
+    if (m_interface && m_control)
+        curl_easy_setopt(m_interface, CURLOPT_XFERINFODATA, this);
     return *this;
 }
 
@@ -225,6 +315,8 @@ auto curl_easy_t::bind_transport(CURL* handle) -> void
     {
         api_curl(curl_easy_setopt(handle, CURLOPT_UPLOAD, 1L));
         api_curl(curl_easy_setopt(handle, CURLOPT_CUSTOMREQUEST, "PATCH"));
+        api_curl(curl_easy_setopt(handle, CURLOPT_INFILESIZE_LARGE,
+            static_cast<curl_off_t>(m_read->m_payload.size())));
     }
     else if (m_verb == "DELETE")
         api_curl(curl_easy_setopt(handle, CURLOPT_CUSTOMREQUEST, "DELETE"));
@@ -270,14 +362,25 @@ curl_easy_t::operator bool() const
 auto curl_easy_t::clear() -> void
 {
     m_cache_key.clear();
+    m_secondary_control.reset();
+    m_external_cancel = nullptr;
     m_verb.clear();
     m_failures = 0;
     m_suspended = false;
+    m_checkpoint_pending = false;
     m_retry_at = {};
+    m_deadline = {};
+    if (m_interface)
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_TIMEOUT_MS, 0L));
     m_host.clear();
     m_path.clear();
     m_query.clear();
     m_header.clear();
+    m_response_code = 0;
+    m_http_version = 0;
+    m_num_connects = 0;
+    m_curl_result = CURLE_OK;
+    m_retry_after.reset();
     return;
 }
 
@@ -331,10 +434,13 @@ auto curl_easy_t::method_get() -> void
     m_cache_key.clear();
     m_read->m_payload.clear();
     method();
-	api_curl(curl_easy_setopt(m_interface, CURLOPT_CUSTOMREQUEST, nullptr));
-	api_curl(curl_easy_setopt(m_interface, CURLOPT_UPLOAD, 0L));
-    //When setting CURLOPT_HTTPGET to 1, libcurl automatically sets CURLOPT_NOBODY to 0 and CURLOPT_UPLOAD to 0.
-	api_curl(curl_easy_setopt(m_interface, CURLOPT_HTTPGET, 1L));
+    if (m_interface)
+    {
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_CUSTOMREQUEST, nullptr));
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_UPLOAD, 0L));
+        //When setting CURLOPT_HTTPGET to 1, libcurl automatically sets CURLOPT_NOBODY to 0 and CURLOPT_UPLOAD to 0.
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_HTTPGET, 1L));
+    }
     return;
 }
 
@@ -343,14 +449,17 @@ auto curl_easy_t::method_post(std::string payload) -> void
     m_verb = "POST";
     m_cache_key.clear();
     method();
-	api_curl(curl_easy_setopt(m_interface, CURLOPT_CUSTOMREQUEST, nullptr));
-	api_curl(curl_easy_setopt(m_interface, CURLOPT_UPLOAD, 0L));
-    //When setting CURLOPT_POST to 1, libcurl automatically sets CURLOPT_NOBODY and CURLOPT_HTTPGET to 0.
-    api_curl(curl_easy_setopt(m_interface, CURLOPT_POST, 1L));
     m_read->m_progress = 0;
     m_read->m_payload = payload;
-    api_curl(curl_easy_setopt(m_interface, CURLOPT_POSTFIELDSIZE_LARGE,
-        static_cast<curl_off_t>(m_read->m_payload.size())));
+    if (m_interface)
+    {
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_CUSTOMREQUEST, nullptr));
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_UPLOAD, 0L));
+        //When setting CURLOPT_POST to 1, libcurl automatically sets CURLOPT_NOBODY and CURLOPT_HTTPGET to 0.
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_POST, 1L));
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_POSTFIELDSIZE_LARGE,
+            static_cast<curl_off_t>(m_read->m_payload.size())));
+    }
     return;
 }
 
@@ -359,10 +468,15 @@ auto curl_easy_t::method_patch(std::string payload) -> void
     m_verb = "PATCH";
     m_cache_key.clear();
     method();
-	api_curl(curl_easy_setopt(m_interface, CURLOPT_CUSTOMREQUEST, "PATCH"));
-	api_curl(curl_easy_setopt(m_interface, CURLOPT_UPLOAD, 1L));
     m_read->m_progress = 0;
     m_read->m_payload = payload;
+    if (m_interface)
+    {
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_CUSTOMREQUEST, "PATCH"));
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_UPLOAD, 1L));
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_INFILESIZE_LARGE,
+            static_cast<curl_off_t>(m_read->m_payload.size())));
+    }
     return;
 }
 
@@ -387,19 +501,36 @@ auto curl_easy_t::run() -> void
         //Rewind the request body before retrying a failed PATCH/POST. Otherwise
         //folder publication retries send an empty body after the first attempt.
         failed(reason);
+        if (m_throw_on_pause && m_control && m_control->paused)
+            throw std::runtime_error{m_control->reason()};
         }
 	return;
 }
 
 auto curl_easy_t::run_try() -> void
 {
+    if (m_interface && m_control)
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_XFERINFODATA, this));
     while (true)
     {
         acknowledge_pause();
+        auto check_deadline = [this]
+        {
+            if (m_deadline != std::chrono::steady_clock::time_point{} &&
+                std::chrono::steady_clock::now() >= m_deadline)
+            {
+                if (m_control)
+                    m_control->fail("HTTP request timed out.");
+                throw std::runtime_error{"HTTP request timed out."};
+            }
+        };
         while (!runnable())
         {
             if (cancelled())
                 throw std::runtime_error{"Task cancelled."};
+            if (m_throw_on_pause && m_control && m_control->paused)
+                throw std::runtime_error{m_control->reason()};
+            check_deadline();
             std::this_thread::sleep_for(std::chrono::milliseconds{5});
         }
         if (replay())
@@ -409,6 +540,7 @@ auto curl_easy_t::run_try() -> void
         {
             if (cancelled())
                 throw std::runtime_error{"Task cancelled."};
+            check_deadline();
             if (!runnable())
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds{5});
@@ -425,18 +557,85 @@ auto curl_easy_t::run_try() -> void
                 if (!m_control)
                     throw;
                 m_control->fail(error.what());
+                if (m_throw_on_pause && m_control->paused)
+                    throw std::runtime_error{m_control->reason()};
             }
             if (!prepared)
                 std::this_thread::sleep_for(std::chrono::milliseconds{5});
         }
         if (interrupted()) continue;
+        bool slot_acquired{};
+        while (true)
+        {
+            if (cancelled())
+                throw std::runtime_error{"Task cancelled."};
+            if (interrupted())
+                break;
+            check_deadline();
+            if (acquire_dispatch_slot())
+            {
+                slot_acquired = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        if (!slot_acquired) continue;
+        struct dispatch_guard_t
+        {
+            curl_easy_t& owner;
+            bool released{ false };
+            auto finish(bool succeeded, bool record_feedback = true) -> void
+            {
+                if (!released)
+                {
+                    released = true;
+                    owner.release_dispatch_slot(succeeded, record_feedback);
+                }
+            }
+            ~dispatch_guard_t()
+            {
+                if (!released) owner.release_dispatch_slot(false, false);
+            }
+        } dispatch_guard{ *this };
+        if (interrupted())
+        {
+            dispatch_guard.finish(false, false);
+            continue;
+        }
+        if (m_deadline != std::chrono::steady_clock::time_point{})
+        {
+            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                m_deadline - std::chrono::steady_clock::now());
+            if (rem <= std::chrono::milliseconds{0})
+            {
+                dispatch_guard.finish(false, false);
+                check_deadline();
+            }
+            const auto clamped = std::clamp(rem, std::chrono::milliseconds{1}, std::chrono::milliseconds{300000});
+            api_curl(curl_easy_setopt(m_interface, CURLOPT_TIMEOUT_MS, static_cast<long>(clamped.count())));
+        }
+        else if (m_interface)
+        {
+            api_curl(curl_easy_setopt(m_interface, CURLOPT_TIMEOUT_MS, 0L));
+        }
         m_response_code = 0;
+        m_http_version = 0;
+        m_num_connects = 0;
+        m_curl_result = CURLE_OK;
+        m_retry_after.reset();
         m_write = std::make_unique<write_t>();
         api_curl(curl_easy_setopt(m_interface, CURLOPT_WRITEDATA, static_cast<void*>(m_write.get())));
         try
         {
             if (!m_control)
-                api_curl(curl_easy_perform(m_interface));
+            {
+                const CURLcode res{ curl_easy_perform(m_interface) };
+                if (res != CURLE_OK)
+                {
+                    m_curl_result = res;
+                    api_curl(res);
+                }
+            }
             else
             {
                 // Preparation and publication run on their own threads. Drive a
@@ -470,7 +669,15 @@ auto curl_easy_t::run_try() -> void
                     {
                         checked(curl_multi_perform(multi, &running));
                         if (running)
+                        {
+                            if (m_deadline != std::chrono::steady_clock::time_point{} &&
+                                std::chrono::steady_clock::now() >= m_deadline)
+                            {
+                                result = CURLE_OPERATION_TIMEDOUT;
+                                break;
+                            }
                             checked(curl_multi_poll(multi, nullptr, 0, 5, nullptr));
+                        }
                     }
                     aborted = interrupted();
                     int remaining{};
@@ -490,7 +697,8 @@ auto curl_easy_t::run_try() -> void
                 if (aborted && !(finished && result == CURLE_OK))
                 {
                     // Intentional abort is not a network/authentication failure.
-                    curl_easy_t::resume();
+                    dispatch_guard.finish(false, false);
+                    suspend_sync_pending();
                     m_response_code = 0;
                     // No active transfer or idle connection is retained while paused.
                     m_sync_multi.reset();
@@ -499,23 +707,40 @@ auto curl_easy_t::run_try() -> void
                 }
                 if (cancelled())
                     throw std::runtime_error{"Task cancelled."};
-                api_curl(result);
+                if (result != CURLE_OK)
+                {
+                    m_curl_result = result;
+                    api_curl(result);
+                }
             }
 		    api_curl(curl_easy_getinfo(m_interface, CURLINFO_RESPONSE_CODE, &m_response_code));
+            capture_response_metadata();
         }
         catch (lgo::error_t error)
         {
+            dispatch_guard.finish(false, true);
             lgo::log_file(std::string{ error.what() } + " " + error_context() + "\n");
+            if (m_deadline != std::chrono::steady_clock::time_point{} &&
+                std::chrono::steady_clock::now() >= m_deadline)
+            {
+                if (m_control) m_control->fail("HTTP request timed out.");
+                throw std::runtime_error{"HTTP request timed out."};
+            }
             //A connection failure can also leave a partially consumed request body.
             failed("Network connection failed.");
             continue;
         }
+        log_http_response();
+        parse();
+        dispatch_guard.finish(valid(), true);
         break;
     }
-    log_http_response();
-    parse();
     if (valid())
+    {
+        flush_confirmed();
         checkpoint();
+        mark_checkpoint_pending(false);
+    }
     return;
 }
 
@@ -533,12 +758,65 @@ auto curl_easy_t::failure_reason() const -> std::string
     return "HTTP request failed (status " + std::to_string(m_response_code) + ").";
 }
 
+auto curl_easy_t::error_class() const -> http_error_class_t
+{
+    if (m_curl_result != CURLE_OK)
+    {
+        switch (m_curl_result)
+        {
+            case CURLE_URL_MALFORMAT:
+            case CURLE_SSL_CERTPROBLEM:
+            case CURLE_SSL_CIPHER:
+            case CURLE_PEER_FAILED_VERIFICATION:
+            case CURLE_SSL_CACERT_BADFILE:
+            case CURLE_SSL_ISSUER_ERROR:
+                return http_error_class_t::permanent_client;
+            default:
+                return http_error_class_t::transient_server;
+        }
+    }
+    if (m_response_code >= 200 && m_response_code < 300) return http_error_class_t::ok;
+    if (m_response_code == 401) return http_error_class_t::auth_rejected;
+    if (m_response_code == 429) return http_error_class_t::rate_limited;
+    if (m_response_code == 408 || (m_response_code >= 500 && m_response_code < 600))
+        return http_error_class_t::transient_server;
+    if (m_response_code >= 400 && m_response_code < 500)
+        return http_error_class_t::permanent_client;
+    return http_error_class_t::transient_server;
+}
+
+auto curl_easy_t::retry_after() const -> std::optional<std::chrono::seconds>
+{
+    return m_retry_after;
+}
+
+auto curl_easy_t::acquire_dispatch_slot() -> bool
+{
+    return true;
+}
+
+auto curl_easy_t::release_dispatch_slot(bool, bool) -> void
+{
+}
+
+auto curl_easy_t::pending_verification() const -> bool
+{
+    return false;
+}
+
 auto curl_easy_t::resume() -> void
 {
     m_read->m_progress = 0;
     m_write->m_progress = 0;
     m_write->m_payload.clear();
+    m_curl_result = CURLE_OK;
+    m_retry_after.reset();
     return;
+}
+
+auto curl_easy_t::suspend_sync_pending() -> void
+{
+    curl_easy_t::resume();
 }
 
 auto curl_easy_t::payload() -> std::string
@@ -546,26 +824,21 @@ auto curl_easy_t::payload() -> std::string
     return m_write->m_payload;
 }
 
-auto curl_easy_t::debug_callback(CURL*, curl_infotype type, char* data, std::size_t size, void*) -> int
+auto curl_easy_t::debug_callback(CURL*, curl_infotype type, char*, std::size_t size, void*) -> int
 {
-    lgo::log_file("curl_easy_t::debug_callback:\n");
     std::string type_str{ "unknown" };
     switch (type)
     {
         case CURLINFO_TEXT:
-        {
             type_str = "text";
             break;
-        }
         case CURLINFO_HEADER_OUT:
-        {
             type_str = "header_out";
             break;
-        }
-        default: {}
+        default:
+            break;
     }
-    lgo::log_file("type: " + type_str + "\n");
-    lgo::log_file(std::string( data, size ) + "\n");
+    lgo::log_file("curl_easy_t::debug_callback: type=" + type_str + " bytes=" + std::to_string(size) + "\n");
     return 0;
 }
 
@@ -573,11 +846,11 @@ auto curl_easy_t::read_callback(char* dest, std::size_t, std::size_t size, void*
 {
     auto src{ static_cast<read_t*>(src_void) };
     size = std::min(size, static_cast<std::size_t>(src->m_payload.size() - src->m_progress));
-    for (std::size_t i{ 0 }; i < size; ++i)
+    if (size)
     {
-        dest[i] = src->m_payload[src->m_progress + i];
+        std::memcpy(dest, src->m_payload.data() + src->m_progress, size);
+        src->m_progress += size;
     }
-    src->m_progress += size;
     return size;
 }
 
@@ -611,18 +884,14 @@ auto curl_easy_t::seek_callback(void* read_void, curl_off_t offset, int origin) 
 
 auto curl_easy_t::write_callback(char* src, std::size_t, std::size_t size, void* dest_void) -> std::size_t
 {
-    auto dest{ static_cast<std::string*>(dest_void) };
-    auto size_orig{ dest->size() };
-    dest->resize(size_orig + size);
-    for (std::size_t i{ 0 }; i < size; ++i)
-    {
-        (*dest)[size_orig + i] = src[i];
-    }
+    auto dest{ static_cast<write_t*>(dest_void) };
+    dest->m_payload.append(src, size);
     return size;
 }
 
 auto curl_easy_t::method() -> void
 {
+    if (!m_interface) return;
     //Set URL.
     std::string url{ m_host + m_path };
 	if (!m_query.empty())
@@ -645,6 +914,10 @@ auto curl_easy_t::method() -> void
     {
         m_header_curl = curl_slist_append(m_header_curl, (i.first + ": " + i.second).c_str());
     }
+    if ((m_verb == "POST" || m_verb == "PATCH") && !m_header.contains("Expect") && !m_header.contains("expect"))
+    {
+        m_header_curl = curl_slist_append(m_header_curl, "Expect:");
+    }
     api_curl(curl_easy_setopt(m_interface, CURLOPT_HTTPHEADER, m_header_curl));
     return;
 }
@@ -653,7 +926,72 @@ auto curl_easy_t::method_delete() -> void
 {
     method_get();
     m_verb = "DELETE";
-    api_curl(curl_easy_setopt(m_interface, CURLOPT_CUSTOMREQUEST, "DELETE"));
+    if (m_interface)
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_CUSTOMREQUEST, "DELETE"));
+}
+auto curl_easy_t::update_socket_hooks() -> void
+{
+    if (!m_interface) return;
+    if (!m_control && !m_secondary_control)
+    {
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_OPENSOCKETFUNCTION, nullptr));
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_CLOSESOCKETFUNCTION, nullptr));
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_NOPROGRESS, 1L));
+        return;
+    }
+    if (!m_socket_dispatch) m_socket_dispatch = std::make_unique<socket_dispatch_t>();
+    m_socket_dispatch->primary = m_control ? m_control : m_secondary_control;
+    m_socket_dispatch->secondary = (m_control && m_secondary_control && m_control != m_secondary_control)
+        ? m_secondary_control
+        : nullptr;
+    api_curl(curl_easy_setopt(
+        m_interface, CURLOPT_OPENSOCKETFUNCTION,
+        +[](void* context, curlsocktype, curl_sockaddr* address) -> curl_socket_t
+        {
+            auto* dispatch = static_cast<socket_dispatch_t*>(context);
+            const auto sock = dispatch->primary->socket_open(address->family, address->socktype, address->protocol);
+            if (sock == static_cast<std::uintptr_t>(-1))
+                return static_cast<curl_socket_t>(sock);
+            if (dispatch->secondary)
+            {
+                bool already_cancelled{};
+                {
+                    std::unique_lock lock{ dispatch->secondary->mutex };
+                    already_cancelled = dispatch->secondary->cancelled;
+                    if (!already_cancelled) dispatch->secondary->sockets.insert(sock);
+                }
+                if (already_cancelled)
+                {
+                    dispatch->primary->socket_close(sock);
+                    return static_cast<curl_socket_t>(-1);
+                }
+            }
+            return static_cast<curl_socket_t>(sock);
+        }));
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_OPENSOCKETDATA, m_socket_dispatch.get()));
+    api_curl(curl_easy_setopt(
+        m_interface, CURLOPT_CLOSESOCKETFUNCTION, +[](void* context, curl_socket_t socket) -> int
+        {
+            auto* dispatch = static_cast<socket_dispatch_t*>(context);
+            if (dispatch->secondary)
+            {
+                std::unique_lock lock{ dispatch->secondary->mutex };
+                dispatch->secondary->sockets.erase(socket);
+            }
+            return dispatch->primary->socket_close(socket);
+        }));
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_CLOSESOCKETDATA, m_socket_dispatch.get()));
+    api_curl(curl_easy_setopt(
+        m_interface, CURLOPT_XFERINFOFUNCTION,
+        +[](void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int
+        { return context && static_cast<curl_easy_t*>(context)->cancelled() ? 1 : 0; }));
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_XFERINFODATA, this));
+    api_curl(curl_easy_setopt(m_interface, CURLOPT_NOPROGRESS, 0L));
+}
+auto curl_easy_t::set_secondary_control(std::shared_ptr<request_control_t> control) -> void
+{
+    m_secondary_control = std::move(control);
+    update_socket_hooks();
 }
 auto curl_easy_t::control_set(std::shared_ptr<request_control_t> control) -> void
 {
@@ -664,33 +1002,7 @@ auto curl_easy_t::control_set(std::shared_ptr<request_control_t> control) -> voi
     m_control = std::move(control);
     m_epoch = m_control ? m_control->epoch.load() : 0;
     acknowledge_pause();
-    if (!m_control)
-    {
-        api_curl(curl_easy_setopt(m_interface, CURLOPT_OPENSOCKETFUNCTION, nullptr));
-        api_curl(curl_easy_setopt(m_interface, CURLOPT_CLOSESOCKETFUNCTION, nullptr));
-        api_curl(curl_easy_setopt(m_interface, CURLOPT_NOPROGRESS, 1L));
-        return;
-    }
-    // Synchronous preparation/listing workers need the same Schannel wake-up
-    // as the main multi worker, otherwise their future can delay shutdown 300s.
-    api_curl(curl_easy_setopt(
-        m_interface, CURLOPT_OPENSOCKETFUNCTION,
-        +[](void *context, curlsocktype, curl_sockaddr *address) -> curl_socket_t
-        {
-            return static_cast<curl_socket_t>(static_cast<request_control_t *>(context)->socket_open(
-                address->family, address->socktype, address->protocol));
-        }));
-    api_curl(curl_easy_setopt(m_interface, CURLOPT_OPENSOCKETDATA, m_control.get()));
-    api_curl(curl_easy_setopt(
-        m_interface, CURLOPT_CLOSESOCKETFUNCTION, +[](void *context, curl_socket_t socket) -> int
-        { return static_cast<request_control_t *>(context)->socket_close(socket); }));
-    api_curl(curl_easy_setopt(m_interface, CURLOPT_CLOSESOCKETDATA, m_control.get()));
-    api_curl(curl_easy_setopt(
-        m_interface, CURLOPT_XFERINFOFUNCTION,
-        +[](void *context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int
-        { return context && static_cast<request_control_t *>(context)->cancelled ? 1 : 0; }));
-    api_curl(curl_easy_setopt(m_interface, CURLOPT_XFERINFODATA, m_control.get()));
-    api_curl(curl_easy_setopt(m_interface, CURLOPT_NOPROGRESS, m_control ? 0L : 1L));
+    update_socket_hooks();
 }
 auto curl_easy_t::runnable() -> bool
 {
@@ -701,7 +1013,8 @@ auto curl_easy_t::runnable() -> bool
             m_epoch = m_control->epoch;
             m_failures = 0;
             m_retry_at = {};
-            manual_retry();
+            if (!has_pending_checkpoint())
+                manual_retry();
         }
         if (m_control->cancelled || m_control->paused || m_control->user_paused)
             return false;
@@ -720,6 +1033,9 @@ auto curl_easy_t::authentication_failure() const -> bool
 auto curl_easy_t::failed(std::string reason) -> void
 {
     const bool auth{authentication_failure()};
+    const auto cls{error_class()};
+    const auto server_retry_after{retry_after()};
+    const bool verifying{pending_verification()};
     try
     {
         resume();
@@ -731,18 +1047,67 @@ auto curl_easy_t::failed(std::string reason) -> void
         m_control->fail(error.what());
         return;
     }
-    if (m_control && !auth)
+    const auto now = std::chrono::steady_clock::now();
+    if (m_deadline != std::chrono::steady_clock::time_point{} && now >= m_deadline)
     {
-        const int limit{m_control->retry_limit};
+        auto msg = reason + " (timeout deadline reached)";
+        if (m_control)
+            m_control->fail(std::move(msg));
+        else
+            throw std::runtime_error{std::move(msg)};
+        return;
+    }
+    if (!auth)
+    {
+        if (verifying)
+        {
+            m_retry_at = {};
+            return;
+        }
+        if (cls == http_error_class_t::permanent_client || cls == http_error_class_t::quota_exhausted)
+        {
+            if (m_control)
+                m_control->fail(std::move(reason));
+            else
+                throw std::runtime_error{std::move(reason)};
+            return;
+        }
+        if (server_retry_after && *server_retry_after > std::chrono::seconds{300})
+        {
+            auto timeout_msg = reason + " (Retry-After " + std::to_string(server_retry_after->count()) + "s exceeds budget)";
+            if (m_control)
+                m_control->fail(std::move(timeout_msg));
+            else
+                throw std::runtime_error{std::move(timeout_msg)};
+            return;
+        }
+        const int limit{m_control ? m_control->retry_limit.load() : -1};
         if (limit >= 0 && m_failures >= static_cast<unsigned>(limit))
-            m_control->fail(std::move(reason));
+        {
+            if (m_control)
+                m_control->fail(std::move(reason));
+            else
+                throw std::runtime_error{std::move(reason)};
+        }
         else
         {
-            // Unlimited retries still need backoff. Incrementing only inside
-            // the finite-limit condition kept the default (-1) at one second.
+            const auto base_ms = std::chrono::milliseconds{ (1ULL << std::min<unsigned>(m_failures, 6u)) * 1000ULL };
+            thread_local std::mt19937_64 rng{ std::random_device{}() };
+            const auto jitter_max = static_cast<std::uint64_t>(base_ms.count() / 2);
+            const auto jitter_ms = jitter_max
+                ? std::chrono::milliseconds{ std::uniform_int_distribution<std::uint64_t>{ 0, jitter_max }(rng) }
+                : std::chrono::milliseconds{ 0 };
+            auto backoff = std::min(base_ms + jitter_ms, std::chrono::milliseconds{ 180000 });
+            if (server_retry_after)
+            {
+                const auto server_ms = std::chrono::duration_cast<std::chrono::milliseconds>(*server_retry_after);
+                if (server_ms > backoff) backoff = server_ms;
+            }
+            auto retry_at = now + backoff;
+            if (m_deadline != std::chrono::steady_clock::time_point{} && retry_at > m_deadline)
+                retry_at = m_deadline;
             if (m_failures < std::numeric_limits<unsigned>::max()) ++m_failures;
-            m_retry_at = std::chrono::steady_clock::now() +
-                std::chrono::seconds{std::min(29u, m_failures) + 1};
+            m_retry_at = retry_at;
         }
     }
 }

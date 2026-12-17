@@ -35,22 +35,40 @@ export namespace lgo
             alignas(16) glm::vec3 color{};
         };
 
+        struct vertex_slab_t
+        {
+            buffer_t buffer{};
+            std::byte* mapped{};
+            std::uint32_t next_slot{};
+            std::vector<std::uint32_t> free_slots{};
+        };
+
+        constexpr static std::size_t vertex_slot_stride{ 256 };
+        constexpr static std::size_t vertex_slab_slots{ 16384 };
+        constexpr static std::uint32_t descriptor_pool_sets{ 4096 };
+
         static engine_t* m_engine;
+        static bool m_gpu_ready;
         static descriptor_set_layout_t m_solid_descriptor_set_layout;
         static descriptor_set_layout_t m_texture_descriptor_set_layout;
         static pipeline_state_t m_solid_pipeline_state;
         static pipeline_state_t m_texture_pipeline_state;
         static vk::raii::Sampler m_sampler;
         static buffer_t m_cursor_vertices;
+        static std::mutex m_allocator_mutex;
+        static std::uint64_t m_gpu_epoch;
+        static std::vector<vertex_slab_t> m_vertex_slabs;
+        static std::vector<vk::raii::DescriptorPool> m_descriptor_pools;
 
-        buffer_t m_vertex_buffer{};
+        std::size_t m_slab_index{ std::numeric_limits<std::size_t>::max() };
+        std::uint32_t m_slab_slot{};
+        std::uint64_t m_instance_epoch{};
         std::size_t m_vertex_buffer_size{};
 
         pos_2D m_pos{};
         size_2D m_size{};
         float m_depth{};
         color_t m_color{};
-        vk::raii::DescriptorPool m_descriptor_pool{ nullptr };
         vk::raii::DescriptorSet m_descriptor_set{ nullptr };
         image_view_t* m_image_view{};
         pos_2D m_texture_pos{};
@@ -58,6 +76,7 @@ export namespace lgo
         size_2D m_texture_axis_y{};
         mutable std::recursive_mutex m_mutex{};
         bool m_texture_enable{};
+        bool m_vertex_dirty{};
         const pos_2D* m_clip_pos{};
         const size_2D* m_clip_size{};
         std::string m_name{};
@@ -68,11 +87,13 @@ export namespace lgo
         auto create_gpu() -> void;
         auto create_vertex_buffer() -> void;
         auto upload_vertex_data() -> void;
+        auto flush_vertex_if_dirty() -> void;
         template<typename t_type>
         auto upload_vertex_data(const t_type& vertex_data) -> void;
     public:
         static auto init(engine_t* engine) -> void;
         static auto uninit() -> void;
+        static auto shutdown() -> void;
         static auto render
         (
             const std::set<rect_primitive_t*>& rect,
@@ -96,6 +117,9 @@ export namespace lgo
         };
         rect_primitive_t() = default;
         rect_primitive_t(const ctor_t& ctor);
+        rect_primitive_t(const rect_primitive_t&) = delete;
+        auto operator=(const rect_primitive_t&) -> rect_primitive_t& = delete;
+        ~rect_primitive_t();
         
         auto set_pos(pos_2D pos) -> void;
         auto set_size(size_2D size) -> void;

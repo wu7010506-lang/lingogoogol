@@ -16,5 +16,6 @@ export namespace lgo
         auto clear() -> void;
         auto exclusive(const std::function<void(void)>& lose) -> void;
         auto share(const std::function<void(void)>& lose) -> void;
+        auto active() const noexcept -> bool { return !m_on.empty() || !m_pending.empty(); }
     };
 }

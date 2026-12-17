@@ -19,6 +19,30 @@ namespace
 {
     std::atomic_bool batch_gzip{};
 
+    auto make_verify_get_request(const blob_create_verify_t& verify) -> http_request_t
+    {
+        http_request_t req;
+        req.host_set(google_easy_t::default_api_host());
+        req.path_set("/drive/v3/files/" + verify.id);
+        req.query_set("fields", "id,name,description,spaces,trashed,appProperties");
+        req.method_set("GET");
+        return req;
+    }
+
+    auto class_priority(http_error_class_t cls) -> int
+    {
+        switch (cls)
+        {
+            case http_error_class_t::ok: return 0;
+            case http_error_class_t::transient_server: return 1;
+            case http_error_class_t::rate_limited: return 2;
+            case http_error_class_t::auth_rejected: return 3;
+            case http_error_class_t::permanent_client: return 4;
+            case http_error_class_t::quota_exhausted: return 5;
+        }
+        return 0;
+    }
+
     #ifdef LGO_HAVE_ZLIB
     auto gzip_body(const std::string& body) -> std::string
     {
@@ -46,37 +70,6 @@ namespace
         return result;
     }
     #endif
-
-    auto api_error_reason(const std::string& body) -> std::string
-    {
-        // Messages may contain filenames, file contents or credentials. Only
-        // emit documented reason identifiers, never arbitrary server strings.
-        static constexpr std::string_view known[]{
-            "badRequest", "invalid", "invalidParameter", "invalidValue", "parseError", "required",
-            "notFound", "insufficientPermissions", "appNotAuthorizedToFile", "forbidden", "authError",
-            "rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "storageQuotaExceeded",
-            "activeItemCreationLimitExceeded", "teamDriveFileLimitExceeded", "teamDriveHierarchyTooDeep",
-            "numChildrenInNonRootLimitExceeded", "notSupportedForAppDataFolderFiles",
-            "downloadQuotaExceeded", "sharingRateLimitExceeded", "backendError", "internalError"};
-        if (body.size() > 65536) return {};
-        const auto data = nlohmann::json::parse(body, nullptr, false);
-        if (!data.is_object()) return {};
-        const auto error = data.find("error");
-        if (error == data.end() || !error->is_object()) return {};
-        const auto errors = error->find("errors");
-        if (errors == error->end() || !errors->is_array()) return {};
-        for (const auto& item : *errors)
-        {
-            if (!item.is_object()) continue;
-            const auto reason = item.find("reason");
-            if (reason != item.end() && reason->is_string())
-            {
-                const auto& text = reason->get_ref<const std::string&>();
-                if (std::ranges::find(known, text) != std::end(known)) return text;
-            }
-        }
-        return {};
-    }
 }
 
 auto google_batch_t::gzip_available() -> bool
@@ -120,6 +113,19 @@ auto google_batch_t::clear() -> void
     m_gzip = false;
     m_body.clear();
     m_failure.clear();
+    m_batch_error_class = http_error_class_t::ok;
+    m_batch_error_reason.clear();
+    m_batch_retry_after.reset();
+    m_had_rate_limit = false;
+    m_had_project_rate_limit = false;
+    m_had_project_quota_exhausted = false;
+    m_had_account_quota_exhausted = false;
+    m_account_quota_reason.clear();
+    m_had_auth_error = false;
+    m_had_write_success = false;
+    m_had_verify_transition = false;
+    m_precheck_evaluated = false;
+    m_last_attempt_units = 0;
     return;
 }
 
@@ -148,7 +154,7 @@ auto google_batch_t::part_count() -> std::uint64_t
 auto google_batch_t::request_add() -> std::uint64_t
 {
     m_part[m_id_current] = part_t{};
-    m_part[m_id_current].m_request.host_set("https://www.googleapis.com");
+    m_part[m_id_current].m_request.host_set(default_api_host());
     return m_id_current++;
 }
 
@@ -167,9 +173,57 @@ auto google_batch_t::response_get(std::uint64_t id) -> http_response_t&
     return m_part[id].m_response;
 }
 
+auto google_batch_t::set_part_create_verify(std::uint64_t id, blob_create_verify_t verify) -> void
+{
+    m_part.at(id).m_create_verify = std::move(verify);
+}
+
+auto google_batch_t::copy_part_from(const google_batch_t& source, std::uint64_t source_id) -> std::uint64_t
+{
+    const auto new_id = request_add();
+    const auto& src = source.m_part.at(source_id);
+    auto& dst = m_part.at(new_id);
+    dst = src;
+    return new_id;
+}
+
 auto google_batch_t::response_allow_missing(std::uint64_t id) -> void
 {
     m_part.at(id).m_allow_missing = true;
+}
+
+auto google_batch_t::configure_direct_request(const http_request_t& request) -> void
+{
+    m_path = request.path_get();
+    m_query.clear();
+    for (const auto& [name, value] : request.queries()) m_query[name] = value;
+    m_header.clear();
+    for (const auto& [name, value] : request.headers()) m_header[name] = value;
+    const auto verb_str = request.method_get();
+    if (verb_str == "GET") curl_easy_t::method_get();
+    else if (verb_str == "PATCH") curl_easy_t::method_patch(request.body_get());
+    else if (verb_str == "DELETE") curl_easy_t::method_delete();
+    else if (verb_str == "POST") curl_easy_t::method_post(request.body_get());
+    else throw std::logic_error{"Unsupported direct request method."};
+}
+
+auto google_batch_t::estimated_quota_units() const -> std::uint64_t
+{
+    if (m_last_attempt_units > 0) return m_last_attempt_units;
+    if (m_direct) return google_easy_t::estimated_quota_units();
+    std::uint64_t sum{};
+    for (const auto& [unused, part] : m_part)
+    {
+        if (part.m_valid || part.m_verify_permanent_fail) continue;
+        if (part.m_verify_phase != create_verify_phase_t::none)
+            sum += 5ULL;
+        else
+        {
+            const auto& v = part.m_request.method_get();
+            sum += (v == "POST" || v == "PATCH" || v == "DELETE") ? 50ULL : 5ULL;
+        }
+    }
+    return sum;
 }
 
 auto google_batch_t::method_post() -> void
@@ -194,16 +248,150 @@ auto google_batch_t::method_single() -> void
 {
     if (m_part.size()!=1) throw std::logic_error{"A direct request requires exactly one part."};
     m_direct = true;
-    const auto& request = m_part.begin()->second.m_request;
-    google_easy_t::path_set(request.path_get());
-    for (const auto& [name,value] : request.queries()) query_set(name,value);
-    for (const auto& [name,value] : request.headers()) header_set(name,value);
-    const auto verb = request.method_get();
-    if (verb=="GET") method_get();
-    else if (verb=="PATCH") method_patch(request.body_get());
-    else if (verb=="DELETE") method_delete();
-    else if (verb=="POST") curl_easy_t::method_post(request.body_get());
-    else throw std::logic_error{"Unsupported direct request method."};
+    const auto& part = m_part.begin()->second;
+    if (part.m_verify_phase != create_verify_phase_t::none && part.m_create_verify)
+    {
+        const auto verify_req = make_verify_get_request(*part.m_create_verify);
+        configure_direct_request(verify_req);
+        m_last_attempt_units = 5ULL;
+    }
+    else
+    {
+        configure_direct_request(part.m_request);
+        const auto& v = part.m_request.method_get();
+        m_last_attempt_units = (v == "POST" || v == "PATCH" || v == "DELETE") ? 50ULL : 5ULL;
+    }
+}
+
+auto google_batch_t::evaluate_replay_journal() -> bool
+{
+    bool any_durable{};
+    for (const auto& [unused, part] : m_part)
+    {
+        if (part.m_create_verify && part.m_create_verify->durable_reservation)
+        {
+            any_durable = true;
+            break;
+        }
+    }
+    if (!any_durable || !m_journal) return false;
+
+    bool changed{};
+    std::vector<blob_create_verify_t> new_intents;
+    std::vector<std::uint64_t> confirmed_ids;
+    std::vector<std::uint64_t> precheck_ids;
+    const bool first_eval = !m_precheck_evaluated;
+
+    for (auto& [part_id, part] : m_part)
+    {
+        if (!part.m_create_verify || !part.m_create_verify->durable_reservation || part.m_valid)
+            continue;
+        const auto& verify = *part.m_create_verify;
+        if (first_eval)
+        {
+            if (const auto stored = m_journal->create_intent(verify.id);
+                stored && *stored != verify)
+            {
+                throw std::runtime_error{"Saved upload verification fingerprint changed."};
+            }
+        }
+        if (m_journal->is_blob_confirmed(verify.id))
+        {
+            confirmed_ids.push_back(part_id);
+            continue;
+        }
+        if (first_eval)
+        {
+            if (m_journal->has_restored_create_intent(verify.id))
+                precheck_ids.push_back(part_id);
+            else
+                new_intents.push_back(verify);
+        }
+    }
+    if (!new_intents.empty()) m_journal->record_create_intents(new_intents);
+    for (const auto part_id : confirmed_ids)
+    {
+        auto& part = m_part.at(part_id);
+        part.m_valid = true;
+        part.m_verify_phase = create_verify_phase_t::none;
+        part.m_response = http_response_t{"HTTP/1.1 200 OK\r\n\r\n{\"id\":\"" + part.m_create_verify->id + "\"}"};
+        changed = true;
+    }
+    for (const auto part_id : precheck_ids)
+    {
+        auto& part = m_part.at(part_id);
+        part.m_verify_phase = create_verify_phase_t::precheck_get;
+        changed = true;
+    }
+    m_precheck_evaluated = true;
+
+    bool all_valid{true};
+    for (const auto& [unused, part] : m_part)
+    {
+        if (!part.m_valid)
+        {
+            all_valid = false;
+            break;
+        }
+    }
+    if (all_valid)
+    {
+        m_response_code = 200;
+        return true;
+    }
+    if (changed)
+    {
+        if (m_direct)
+        {
+            const auto saved = auth_retries();
+            method_single();
+            auth_retries_set(saved);
+        }
+        else
+        {
+            body_generate();
+            m_read->m_payload = body_payload();
+            if (m_interface)
+                api_curl(curl_easy_setopt(m_interface, CURLOPT_POSTFIELDSIZE_LARGE,
+                    static_cast<curl_off_t>(m_read->m_payload.size())));
+        }
+    }
+    return false;
+}
+
+auto google_batch_t::replay() -> bool
+{
+    bool any_durable{};
+    for (const auto& [unused, part] : m_part)
+    {
+        if (part.m_create_verify && part.m_create_verify->durable_reservation)
+        {
+            any_durable = true;
+            break;
+        }
+    }
+    if (any_durable)
+        return evaluate_replay_journal();
+    return curl_easy_t::replay();
+}
+
+auto google_batch_t::checkpoint() -> void
+{
+    bool any_durable{};
+    for (const auto& [unused, part] : m_part)
+    {
+        if (part.m_create_verify && part.m_create_verify->durable_reservation)
+        {
+            any_durable = true;
+            break;
+        }
+    }
+    if (any_durable)
+    {
+        flush_confirmed();
+        return;
+    }
+    curl_easy_t::checkpoint();
 }
 
 auto google_batch_t::run_clear_if_full() -> void
@@ -220,22 +408,211 @@ auto google_batch_t::parse() -> void
 {
     m_auth_rejected = false;
     m_failure.clear();
+    m_batch_error_class = http_error_class_t::ok;
+    m_batch_error_reason.clear();
+    m_batch_retry_after.reset();
+    m_had_rate_limit = false;
+    m_had_project_rate_limit = false;
+    m_had_project_quota_exhausted = false;
+    m_had_account_quota_exhausted = false;
+    m_account_quota_reason.clear();
+    m_had_auth_error = false;
+    m_had_write_success = false;
+    m_had_verify_transition = false;
+
+    std::map<std::string, std::size_t> failures;
+    auto record_failure_class = [&](http_error_class_t cls, const std::string& reason, long code,
+                                    std::optional<std::chrono::seconds> part_ra, bool write_op)
+    {
+        if (cls == http_error_class_t::ok)
+        {
+            if (write_op) m_had_write_success = true;
+            return;
+        }
+        if (cls == http_error_class_t::auth_rejected)
+        {
+            m_auth_rejected = true;
+            m_had_auth_error = true;
+        }
+        else if (cls == http_error_class_t::rate_limited)
+        {
+            m_had_rate_limit = true;
+            if (reason == "rateLimitExceeded" || reason == "dailyLimitExceeded" ||
+                reason == "sharingRateLimitExceeded" || (code == 429 && reason.empty()))
+            {
+                m_had_project_rate_limit = true;
+            }
+        }
+        else if (cls == http_error_class_t::quota_exhausted)
+        {
+            if (reason == "dailyLimitExceeded")
+            {
+                m_had_project_quota_exhausted = true;
+            }
+            else
+            {
+                m_had_account_quota_exhausted = true;
+                if (m_account_quota_reason.empty() && !reason.empty())
+                    m_account_quota_reason = reason;
+            }
+        }
+        if (class_priority(cls) > class_priority(m_batch_error_class))
+        {
+            m_batch_error_class = cls;
+            m_batch_error_reason = reason;
+        }
+        else if (m_batch_error_reason.empty() && !reason.empty())
+        {
+            m_batch_error_reason = reason;
+        }
+        if (part_ra && (!m_batch_retry_after || *part_ra > *m_batch_retry_after))
+            m_batch_retry_after = part_ra;
+    };
+
+    auto process_part = [&](part_t& part, long code, const http_response_t& resp,
+                            std::optional<std::chrono::seconds> part_ra)
+    {
+        const auto& body = resp.body_get();
+        const auto& req_verb = part.m_request.method_get();
+        const bool is_write_verb = (req_verb == "POST" || req_verb == "PATCH");
+
+        if (part.m_create_verify && part.m_create_verify->durable_reservation)
+        {
+            const auto& verify = *part.m_create_verify;
+            if (part.m_verify_phase == create_verify_phase_t::none)
+            {
+                if (code >= 200 && code < 300)
+                {
+                    if (verify_create_2xx_id(body, verify.id))
+                    {
+                        part.m_valid = true;
+                        queue_pending_confirm(verify.id);
+                        m_had_write_success = true;
+                        part.m_response = resp;
+                        return;
+                    }
+                    part.m_verify_permanent_fail = true;
+                    part.m_response = resp;
+                    ++failures["HTTP " + std::to_string(code) + " (id_mismatch)"];
+                    record_failure_class(http_error_class_t::permanent_client, "invalid", code, part_ra, false);
+                    return;
+                }
+                if (code == 409)
+                {
+                    part.m_verify_phase = create_verify_phase_t::conflict_get;
+                    part.m_verify_404_attempts = 0;
+                    part.m_response = resp;
+                    m_had_verify_transition = true;
+                    return;
+                }
+                part.m_response = resp;
+                const auto reason = google_api_error_reason(body);
+                auto status = "HTTP " + std::to_string(code);
+                if (!reason.empty()) status += " (" + reason + ")";
+                ++failures[status];
+                const auto cls = classify_google_http(code, reason, part.m_allow_missing);
+                record_failure_class(cls, reason, code, part_ra, false);
+                return;
+            }
+
+            // Verification GET response (precheck_get or conflict_get).
+            if (code >= 200 && code < 300)
+            {
+                if (verify_created_blob_response(body, verify))
+                {
+                    part.m_valid = true;
+                    part.m_verify_phase = create_verify_phase_t::none;
+                    part.m_response = http_response_t{"HTTP/1.1 200 OK\r\n\r\n{\"id\":\"" + verify.id + "\"}"};
+                    queue_pending_confirm(verify.id);
+                    m_had_verify_transition = true;
+                    return;
+                }
+                part.m_verify_permanent_fail = true;
+                part.m_verify_phase = create_verify_phase_t::none;
+                part.m_response = resp;
+                ++failures["HTTP " + std::to_string(code) + " (verify_mismatch)"];
+                record_failure_class(http_error_class_t::permanent_client, "forbidden", code, part_ra, false);
+                return;
+            }
+            if (code == 404)
+            {
+                part.m_response = resp;
+                if (part.m_verify_phase == create_verify_phase_t::precheck_get)
+                {
+                    part.m_verify_phase = create_verify_phase_t::none;
+                    m_had_verify_transition = true;
+                    return;
+                }
+                if (++part.m_verify_404_attempts > 4)
+                {
+                    part.m_verify_permanent_fail = true;
+                    part.m_verify_phase = create_verify_phase_t::none;
+                    ++failures["HTTP 404 (verify_notFound)"];
+                    record_failure_class(http_error_class_t::permanent_client, "notFound", code, part_ra, false);
+                }
+                else
+                {
+                    ++failures["HTTP 404 (verify_retry)"];
+                    record_failure_class(http_error_class_t::transient_server, "notFound", code, part_ra, false);
+                }
+                return;
+            }
+            part.m_response = resp;
+            const auto reason = google_api_error_reason(body);
+            auto status = "HTTP " + std::to_string(code);
+            if (!reason.empty()) status += " (" + reason + ")";
+            ++failures[status];
+            const auto cls = classify_google_http(code, reason, false);
+            record_failure_class(cls, reason, code, part_ra, false);
+            return;
+        }
+
+        part.m_valid = (code >= 200 && code < 300) || (part.m_allow_missing && code == 404);
+        part.m_response = resp;
+        if (part.m_valid)
+        {
+            if (is_write_verb) m_had_write_success = true;
+            return;
+        }
+        const auto reason = google_api_error_reason(body);
+        auto status = "HTTP " + std::to_string(code);
+        if (!reason.empty()) status += " (" + reason + ")";
+        ++failures[status];
+        const auto cls = classify_google_http(code, reason, part.m_allow_missing);
+        record_failure_class(cls, reason, code, part_ra, false);
+    };
+
     if (m_direct)
     {
+        curl_easy_t::parse();
+        if (transport_failed()) return;
         auto& part = m_part.begin()->second;
-        part.m_response = http_response_t{"HTTP/1.1 " + std::to_string(m_response_code) +
-                                         " Response\r\n\r\n" + payload()};
-        part.m_valid = curl_easy_t::valid() || (part.m_allow_missing && m_response_code==404);
-        m_auth_rejected = m_response_code==401;
-        if (!part.m_valid)
+        http_response_t synthetic{"HTTP/1.1 " + std::to_string(m_response_code) +
+                                  " Response\r\n\r\n" + payload()};
+        process_part(part, m_response_code, synthetic, m_retry_after);
+        api_reason_set(m_batch_error_reason);
+        if (!part.m_valid && !m_had_verify_transition)
         {
             m_failure = "Google request failed: HTTP " + std::to_string(m_response_code);
-            const auto reason = api_error_reason(payload());
-            if (!reason.empty()) m_failure += " (" + reason + ")";
+            if (!m_batch_error_reason.empty()) m_failure += " (" + m_batch_error_reason + ")";
         }
         return;
     }
-    if (!curl_easy_t::valid()) return;
+    if (!curl_easy_t::valid())
+    {
+        curl_easy_t::parse();
+        const auto reason = google_api_error_reason(payload());
+        api_reason_set(reason);
+        m_batch_error_class = transport_failed() ? curl_easy_t::error_class() : classify_google_http(m_response_code, reason);
+        m_batch_error_reason = reason;
+        m_batch_retry_after = m_retry_after;
+        if (m_batch_error_class == http_error_class_t::auth_rejected)
+        {
+            m_auth_rejected = true;
+            m_had_auth_error = true;
+        }
+        return;
+    }
 
     // A successful outer HTTP response can still contain a truncated or invalid
     // multipart body. Validate the entire frame before committing any subresponse;
@@ -279,13 +656,45 @@ auto google_batch_t::parse() -> void
             if (next == std::string::npos || header_end == std::string::npos || header_end >= next)
                 throw std::invalid_argument{ "Truncated multipart response." };
             const auto headers{ response.substr(position, header_end - position) };
-            const std::string id_header{ "Content-ID: response-" };
-            const auto id_position{ headers.find(id_header) };
-            if (id_position == std::string::npos ||
-                (id_position != 0 && headers.substr(id_position - 2, 2) != "\r\n"))
+            std::string_view id_text_view;
+            bool found_content_id{};
+            std::size_t line_pos{};
+            const std::string_view headers_view{ headers };
+            while (line_pos <= headers_view.size())
+            {
+                const auto eol = headers_view.find("\r\n", line_pos);
+                const auto line = (eol == std::string_view::npos)
+                    ? headers_view.substr(line_pos)
+                    : headers_view.substr(line_pos, eol - line_pos);
+                constexpr std::string_view prefix{ "content-id:" };
+                if (line.size() >= prefix.size())
+                {
+                    bool match = true;
+                    for (std::size_t k{}; k < prefix.size(); ++k)
+                    {
+                        const unsigned char c = static_cast<unsigned char>(line[k]);
+                        const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+                        if (lower != prefix[k]) { match = false; break; }
+                    }
+                    if (match)
+                    {
+                        auto val = line.substr(prefix.size());
+                        while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+                        while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
+                        if (val.starts_with("response-"))
+                        {
+                            id_text_view = val.substr(std::string_view{"response-"}.size());
+                            found_content_id = true;
+                            break;
+                        }
+                    }
+                }
+                if (eol == std::string_view::npos) break;
+                line_pos = eol + 2;
+            }
+            if (!found_content_id)
                 throw std::invalid_argument{ "Missing multipart Content-ID." };
-            const auto id_begin{ id_position + id_header.size() };
-            const auto id_text{ headers.substr(id_begin, headers.find("\r\n", id_begin) - id_begin) };
+            const std::string id_text{ id_text_view };
             std::uint64_t id{};
             const auto conversion{ std::from_chars(id_text.data(), id_text.data() + id_text.size(), id) };
             if (conversion.ec != std::errc{} || conversion.ptr != id_text.data() + id_text.size())
@@ -303,27 +712,29 @@ auto google_batch_t::parse() -> void
         if (parsed.size() != m_count)
             throw std::invalid_argument{ "Missing multipart subresponses." };
         // Validate the full frame first, then pair each selected inner status
-        // with its own request. The outer batch is normally HTTP 200.
+        // with its own request summary (no raw bodies/headers or raw Drive IDs). The outer batch is normally HTTP 200.
         for (const auto& [id, raw] : diagnostics)
-            log_http_error_exchange(std::stol(parsed.at(id).status_code_get()),
-                m_part.at(id).m_request.to_str(), raw,
+        {
+            (void)raw;
+            const auto& resp = parsed.at(id);
+            const auto reason = google_api_error_reason(resp.body_get());
+            const auto& req = m_part.at(id).m_request;
+            const auto req_verb = m_part.at(id).m_verify_phase != create_verify_phase_t::none
+                ? std::string{ "GET" } : req.method_get();
+            log_http_error_exchange(std::stol(resp.status_code_get()),
+                req_verb + " " + sanitize_drive_path(req.path_get()),
+                "HTTP " + resp.status_code_get() + (reason.empty() ? "" : " (" + reason + ")"),
                 "batch=" + m_host + m_path + " " + error_context() +
                 " Content-ID=" + std::to_string(id));
-        std::map<std::string, std::size_t> failures;
+        }
         for (auto& [id, response] : parsed)
         {
             auto& part{ m_part.at(id) };
-            part.m_valid = response.status_code_get().starts_with('2') ||
-                (part.m_allow_missing && response.status_code_get() == "404");
-            if (response.status_code_get() == "401") m_auth_rejected = true;
-            if (!part.m_valid)
-            {
-                auto status = "HTTP " + response.status_code_get();
-                const auto reason = api_error_reason(response.body_get());
-                if (!reason.empty()) status += " (" + reason + ")";
-                ++failures[status];
-            }
-            part.m_response = std::move(response);
+            const auto part_code = std::stol(response.status_code_get());
+            std::optional<std::chrono::seconds> part_ra;
+            if (const auto ra_header = response.header_find("Retry-After"))
+                part_ra = parse_retry_after_header(*ra_header);
+            process_part(part, part_code, response, part_ra);
         }
         for (const auto& [status, count] : failures)
         {
@@ -336,9 +747,81 @@ auto google_batch_t::parse() -> void
     {
         // Leave pending parts invalid so the existing retry path resends them.
         // Responses from earlier successful attempts remain available.
+        m_batch_error_class = http_error_class_t::transient_server;
         m_failure = std::string{"Invalid Google batch response: "} + error.what();
         lgo::log_file(m_failure + " " + error_context() + "\n");
     }
+    catch (const std::out_of_range& error)
+    {
+        m_batch_error_class = http_error_class_t::transient_server;
+        m_failure = std::string{"Invalid Google batch response: "} + error.what();
+        lgo::log_file(m_failure + " " + error_context() + "\n");
+    }
+}
+
+auto google_batch_t::error_class() const -> http_error_class_t
+{
+    if (m_curl_result != CURLE_OK) return curl_easy_t::error_class();
+    if (m_batch_error_class != http_error_class_t::ok) return m_batch_error_class;
+    if (m_direct && m_had_verify_transition) return http_error_class_t::transient_server;
+    const bool outer_ok = (m_response_code >= 200 && m_response_code < 300);
+    if (!m_direct && !outer_ok) return google_easy_t::error_class();
+    return http_error_class_t::ok;
+}
+
+auto google_batch_t::pending_verification() const -> bool
+{
+    const bool outer_ok = (m_response_code >= 200 && m_response_code < 300);
+    const bool all_valid = (m_direct || outer_ok) &&
+        std::ranges::all_of(m_part, [](const auto& kv) { return kv.second.m_valid; });
+    const bool any_quota = m_had_project_quota_exhausted || m_had_account_quota_exhausted;
+    return !all_valid && m_batch_error_class == http_error_class_t::ok &&
+           !m_auth_rejected && !m_had_rate_limit && !any_quota &&
+           !m_had_auth_error && m_had_verify_transition;
+}
+
+auto google_batch_t::record_rate_limit_feedback(bool succeeded) -> void
+{
+    const bool outer_ok = (m_response_code >= 200 && m_response_code < 300);
+    if (m_direct || !outer_ok)
+    {
+        google_easy_t::record_rate_limit_feedback(succeeded);
+        return;
+    }
+    auto* limiter = rate_limiter();
+    const auto [proj, addr] = rate_limit_identity();
+    if (!limiter || addr.empty()) return;
+
+    if (m_had_rate_limit)
+    {
+        limiter->record_rate_limit(proj, addr, retry_after().value_or(std::chrono::seconds{ 1 }),
+                                   m_had_project_rate_limit);
+    }
+    if (m_had_project_quota_exhausted)
+    {
+        limiter->record_quota_exhausted(proj, addr, "dailyLimitExceeded");
+    }
+    if (m_had_account_quota_exhausted)
+    {
+        limiter->record_quota_exhausted(proj, addr,
+            m_account_quota_reason.empty() ? std::string_view{ "storageQuotaExceeded" } : std::string_view{ m_account_quota_reason });
+    }
+    if (m_had_auth_error)
+    {
+        limiter->record_auth_error(addr);
+    }
+    const bool any_quota = m_had_project_quota_exhausted || m_had_account_quota_exhausted;
+    if (succeeded && !m_had_rate_limit && !any_quota && !m_had_auth_error)
+    {
+        limiter->record_success(proj, addr, m_had_write_success);
+    }
+}
+
+auto google_batch_t::retry_after() const -> std::optional<std::chrono::seconds>
+{
+    if (m_batch_retry_after && (!m_retry_after || *m_batch_retry_after > *m_retry_after))
+        return m_batch_retry_after;
+    return m_retry_after;
 }
 
 auto google_batch_t::error_context() const -> std::string
@@ -348,7 +831,7 @@ auto google_batch_t::error_context() const -> std::string
 
 auto google_batch_t::failure_reason() const -> std::string
 {
-    return m_failure.empty() ? curl_easy_t::failure_reason() : m_failure;
+    return m_failure.empty() ? google_easy_t::failure_reason() : m_failure;
 }
 
 auto google_batch_t::valid() -> bool
@@ -357,7 +840,7 @@ auto google_batch_t::valid() -> bool
     {
         return false;
     }
-    for (auto i : m_part)
+    for (auto& i : m_part)
     {
         if (!i.second.m_valid)
         {
@@ -369,18 +852,72 @@ auto google_batch_t::valid() -> bool
 
 auto google_batch_t::resume() -> void
 {
-    google_easy_t::resume();
+    if (authorization_rejected())
+    {
+        if (auth_retries_increment() != 0)
+            throw std::runtime_error{ "Google API rejected refreshed credentials (HTTP " +
+                std::to_string(m_response_code) + ")." };
+        reject_sent_token();
+    }
+    curl_easy_t::resume();
     // Consume this attempt's auth failure. A later transport/framing failure
-    // must not mistake an old retained subresponse for another fresh 401.
+    // must not mistake an old retained subresponse for another fresh auth failure.
     m_auth_rejected = false;
-    if (m_direct) return;
+    m_batch_error_class = http_error_class_t::ok;
+    m_batch_error_reason.clear();
+    m_batch_retry_after.reset();
+    m_had_rate_limit = false;
+    m_had_project_rate_limit = false;
+    m_had_project_quota_exhausted = false;
+    m_had_account_quota_exhausted = false;
+    m_account_quota_reason.clear();
+    m_had_auth_error = false;
+    m_had_write_success = false;
+    m_had_verify_transition = false;
+    if (m_direct)
+    {
+        const auto saved = auth_retries();
+        method_single();
+        auth_retries_set(saved);
+        return;
+    }
     body_generate();
     // The method remains POST. Replacing just the pending body preserves the
     // authentication retry budget; method_post() would start a new request.
     m_read->m_payload = body_payload();
-    api_curl(curl_easy_setopt(m_interface, CURLOPT_POSTFIELDSIZE_LARGE,
-        static_cast<curl_off_t>(m_read->m_payload.size())));
+    if (m_interface)
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_POSTFIELDSIZE_LARGE,
+            static_cast<curl_off_t>(m_read->m_payload.size())));
     return;
+}
+
+auto google_batch_t::suspend_sync_pending() -> void
+{
+    google_easy_t::suspend_sync_pending();
+    m_auth_rejected = false;
+    m_batch_error_class = http_error_class_t::ok;
+    m_batch_error_reason.clear();
+    m_batch_retry_after.reset();
+    m_had_rate_limit = false;
+    m_had_project_rate_limit = false;
+    m_had_project_quota_exhausted = false;
+    m_had_account_quota_exhausted = false;
+    m_account_quota_reason.clear();
+    m_had_auth_error = false;
+    m_had_write_success = false;
+    m_had_verify_transition = false;
+    if (m_direct)
+    {
+        const auto saved = auth_retries();
+        method_single();
+        auth_retries_set(saved);
+        return;
+    }
+    body_generate();
+    m_read->m_payload = body_payload();
+    if (m_interface)
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_POSTFIELDSIZE_LARGE,
+            static_cast<curl_off_t>(m_read->m_payload.size())));
 }
 
 auto google_batch_t::request_body() const -> const std::string&
@@ -412,16 +949,38 @@ auto google_batch_t::body_generate() -> void
 {
     m_body = "--" + m_boundary + "\r\n";
     m_count = 0;
-    for (auto i : m_part)
+    m_last_attempt_units = 0;
+    bool has_verify_parts{};
+    for (const auto& [unused, part] : m_part)
     {
-        if (i.second.m_valid)
+        if (!part.m_valid && !part.m_verify_permanent_fail &&
+            part.m_verify_phase != create_verify_phase_t::none)
         {
-            continue;
+            has_verify_parts = true;
+            break;
         }
-        std::string content{ i.second.m_request.to_str() };
+    }
+    for (const auto& [id, part] : m_part)
+    {
+        if (part.m_valid || part.m_verify_permanent_fail)
+            continue;
+        if (has_verify_parts && part.m_verify_phase == create_verify_phase_t::none)
+            continue;
+        std::string content;
+        if (has_verify_parts && part.m_create_verify)
+        {
+            content = make_verify_get_request(*part.m_create_verify).to_str();
+            m_last_attempt_units += 5ULL;
+        }
+        else
+        {
+            content = part.m_request.to_str();
+            const auto& v = part.m_request.method_get();
+            m_last_attempt_units += (v == "POST" || v == "PATCH" || v == "DELETE") ? 50ULL : 5ULL;
+        }
         m_body += "Content-Type: application/http\r\n";
         m_body += "Content-Transfer-Encoding: binary\r\n";
-        m_body += "Content-ID: " + std::to_string(i.first) + "\r\n";
+        m_body += "Content-ID: " + std::to_string(id) + "\r\n";
         m_body += "\r\n" + content + "\r\n";
         m_body += "--" + m_boundary + "\r\n";
         ++m_count;

@@ -29,6 +29,8 @@ export namespace lgo
         std::exception_ptr m_refresh_error{};
         std::function<void(size_2D)> m_callback_window_resize{};
         std::function<void(std::uint64_t)> m_callback_frame_rate{};
+        std::function<void(std::vector<std::string>)> m_callback_drop{};
+        std::vector<std::vector<std::string>> m_pending_drops{};
         std::chrono::steady_clock::time_point m_animation_time{std::chrono::steady_clock::now()};
 
         vk::raii::Context m_context{};
@@ -71,6 +73,7 @@ export namespace lgo
         // before a primitive's mutex and hold it through idle waits AND CPU writes.
         mutable std::recursive_mutex m_gpu_mutex{};
         std::set<rect_primitive_t*> m_rect_primitive{};
+        std::vector<rect_primitive_t*> m_retired_rects{};
         std::string m_name{};
         std::deque<std::chrono::steady_clock::time_point> m_frame_time{};
         
@@ -98,6 +101,7 @@ export namespace lgo
         static auto GLFW_callback_wheel(GLFWwindow* window, double x, double y) -> void;
         static auto GLFW_callback_key(GLFWwindow* window, int key, int scancode, int action, int mods) -> void;
         static auto GLFW_callback_char(GLFWwindow* window, unsigned int codepoint) -> void;
+        static auto GLFW_callback_drop(GLFWwindow* window, int count, const char** paths) -> void;
         static VKAPI_ATTR auto VKAPI_CALL debug_callback
         (
             vk::DebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -115,6 +119,7 @@ export namespace lgo
         auto recreate_swap_chain() -> bool;
         auto update_window_size() -> void;
         auto render_frame() -> void;
+        auto drain_retired_rects() noexcept -> void;
 
         auto transition_image_layout
         (
@@ -163,6 +168,7 @@ export namespace lgo
         auto get_framebuffer_size() const -> size_2D;
         auto callback_window_resize_set(std::function<void(size_2D)> callback) -> void;
         auto callback_frame_rate_set(std::function<void(std::uint64_t)> callback) -> void;
+        auto callback_drop_set(std::function<void(std::vector<std::string>)> callback) -> void;
         auto get_cursor_pos() -> pos_2D;
         auto device_get() -> vk::raii::Device&;
         auto device_physical_get() -> vk::raii::PhysicalDevice&;

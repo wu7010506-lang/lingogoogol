@@ -12,6 +12,36 @@ export {
                               std::string_view tail) -> void;
     auto storage_read(const std::filesystem::path& path) -> std::string;
     auto storage_digest(std::string_view content) -> std::string;
+    auto storage_file_prefix_sha256(const std::filesystem::path& path, std::uint64_t bytes) -> std::string;
+
+    // Incremental SHA-256 hasher backed by EVP_MD_CTX; copyable so callers can
+    // snapshot intermediate prefix digests without re-reading the file.
+    class storage_sha256_t
+    {
+        void* m_ctx{};
+      public:
+        storage_sha256_t();
+        ~storage_sha256_t();
+        storage_sha256_t(const storage_sha256_t& other);
+        storage_sha256_t(storage_sha256_t&& other) noexcept;
+        auto operator=(const storage_sha256_t& other) -> storage_sha256_t&;
+        auto operator=(storage_sha256_t&& other) noexcept -> storage_sha256_t&;
+        auto reset() -> void;
+        auto update(std::string_view data) -> void;
+        auto update_file_prefix(const std::filesystem::path& path, std::uint64_t bytes) -> void;
+        auto hex() const -> std::string;
+    };
+
+    struct blob_create_verify_t
+    {
+        std::string id;
+        std::string expected_space;
+        std::string expected_name_sha256;
+        std::string expected_desc_sha256;
+        std::string op_nonce;
+        bool durable_reservation{};
+        auto operator==(const blob_create_verify_t&) const -> bool = default;
+    };
 
     struct storage_space_t
     {
@@ -65,6 +95,20 @@ export {
         auto reason() const -> std::string;
     };
 
+    struct journal_retire_t
+    {
+        std::vector<std::string> create_intents;
+        std::vector<std::string> confirmed_blobs;
+        std::vector<std::string> allocations;
+        std::vector<std::string> routing;
+        std::vector<std::string> fields;
+        auto empty() const -> bool
+        {
+            return create_intents.empty() && confirmed_blobs.empty() &&
+                   allocations.empty() && routing.empty() && fields.empty();
+        }
+    };
+
     // A task records its intent and ID reservations before remote mutations.
     // Successful responses are kept in task.data so a crash can replay the
     // scheduler without re-transferring completed content or duplicating IDs.
@@ -74,20 +118,54 @@ export {
         mutable std::mutex m_mutex;
         nlohmann::json m_data;
         nlohmann::json m_pending=nlohmann::json::object();
+        std::map<std::string, nlohmann::json> m_pending_progress{};
+        std::set<std::string> m_pending_retire_intents{};
+        std::set<std::string> m_pending_retire_confirmed{};
+        std::set<std::string> m_pending_retire_allocations{};
+        std::set<std::string> m_pending_retire_routing{};
+        std::set<std::string> m_pending_retire_fields{};
+        std::set<std::string> m_restored_intents;
         std::uint64_t m_next_record{};
+        std::uint64_t m_snapshot_seq{};
+        std::size_t m_compaction_threshold{2048};
+        std::uint64_t m_compaction_next_retry_seq{};
+        std::uint64_t m_compaction_fail_streak{};
+        std::size_t m_coalesce_limit{4};
+        std::chrono::milliseconds m_coalesce_window{100};
+        std::size_t m_coalesced_events{};
+        std::chrono::steady_clock::time_point m_last_flush{};
+        std::uint64_t m_flush_count{};
         bool m_initial_saved{};
         bool m_finished{};
         bool m_dirty{};
+        auto has_pending_retire_locked() const -> bool;
+        auto compact_locked() -> void;
         auto save_locked() -> void;
+        auto maybe_flush_locked() -> void;
 
       public:
         task_journal_t(std::filesystem::path path, nlohmann::json intent);
+        ~task_journal_t();
+        auto set_coalesce_policy(std::size_t max_events, std::chrono::milliseconds max_age) -> void;
+        auto set_compaction_threshold(std::size_t record_count) -> void;
+        auto flush() -> void;
+        auto flush_count() const -> std::uint64_t;
+        auto record_count_since_snapshot() const -> std::uint64_t;
         auto data() const -> nlohmann::json;
         auto field(std::string_view key) const -> std::optional<nlohmann::json>;
         auto progress(std::string_view key) const -> std::optional<nlohmann::json>;
         auto progress(std::string_view key, const nlohmann::json& value) -> void;
+        auto progress_coalesced(std::string_view key, const nlohmann::json& value) -> void;
         auto record_routing(const std::vector<std::string>& ids, const std::string& address,
                             const std::string& type) -> void;
+        auto confirm_blobs(const std::vector<std::string>& ids) -> void;
+        auto confirm_blobs_coalesced(const std::vector<std::string>& ids) -> void;
+        auto is_blob_confirmed(std::string_view id) const -> bool;
+        auto record_create_intents(const std::vector<blob_create_verify_t>& intents) -> void;
+        auto create_intent(std::string_view id) const -> std::optional<blob_create_verify_t>;
+        auto has_restored_create_intent(std::string_view id) const -> bool;
+        auto retire_coalesced(const journal_retire_t& retire) -> void;
+        auto compact_now() -> void;
         auto path() const -> const std::filesystem::path& { return m_path; }
         auto set(std::string key, nlohmann::json value) -> void;
         auto allocate(std::string key, std::size_t count,

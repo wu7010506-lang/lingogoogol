@@ -32,6 +32,11 @@ curl_multi_t::curl_multi_t()
     {
         throw;
     }
+    api_curlm(curl_multi_setopt(m_interface, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX));
+    api_curlm(curl_multi_setopt(m_interface, CURLMOPT_MAX_HOST_CONNECTIONS, 8L));
+    api_curlm(curl_multi_setopt(m_interface, CURLMOPT_MAX_TOTAL_CONNECTIONS, 16L));
+    api_curlm(curl_multi_setopt(m_interface, CURLMOPT_MAXCONNECTS, 16L));
+    api_curlm(curl_multi_setopt(m_interface, CURLMOPT_MAX_CONCURRENT_STREAMS, 32L));
     return;
 }
 
@@ -72,7 +77,8 @@ auto curl_multi_t::add(std::unique_ptr<curl_easy_t> easy) -> void
     CURL* key{ easy->interface_get() };
     easy->m_suspended = false;
     if (m_added.contains(key)) throw std::logic_error{ "Curl request is already submitted." };
-    curl_easy_multi_access_t::write_get(*easy) = std::make_unique<curl_easy_t::write_t>();
+    if (!easy->has_pending_checkpoint() || !curl_easy_multi_access_t::write_get(*easy))
+        curl_easy_multi_access_t::write_get(*easy) = std::make_unique<curl_easy_t::write_t>();
     api_curl(curl_easy_setopt(key, CURLOPT_WRITEDATA,
         static_cast<void*>(curl_easy_multi_access_t::write_get(*easy).get())));
     auto [entry, inserted]{ m_added.emplace(key, std::move(easy)) };
@@ -87,11 +93,13 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
     for (auto entry{m_active.begin()}; entry != m_active.end();)
     {
         auto& easy{*m_added.at(*entry)};
-        if (easy.cancelled() || easy.interrupted())
+        const bool failure_park = easy.m_park_on_failure && easy.m_control && easy.m_control->paused;
+        if (easy.cancelled() || easy.interrupted() || failure_park)
         {
             api_curlm(curl_multi_remove_handle(m_interface, *entry));
+            easy.release_dispatch_slot(false, false);
             easy.m_suspended = !easy.cancelled();
-            if (easy.m_suspended) easy.curl_easy_t::resume();
+            if (easy.m_suspended) easy.suspend_sync_pending();
             m_ready.emplace(*entry);
             entry = m_active.erase(entry);
         }
@@ -102,9 +110,36 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
     {
         if (cancelled && cancelled->load()) return 0;
         auto& easy{ *m_added.at(*entry) };
-        if (easy.cancelled() || easy.interrupted())
+        const bool failure_park = easy.m_park_on_failure && easy.m_control && easy.m_control->paused;
+        if (easy.cancelled() || easy.interrupted() || failure_park)
         {
-            easy.m_suspended = !easy.cancelled();
+            if (!easy.cancelled() && easy.has_pending_checkpoint())
+            {
+                if (failure_park)
+                {
+                    easy.m_suspended = true;
+                }
+                else
+                {
+                    try
+                    {
+                        easy.flush_confirmed();
+                        easy.checkpoint();
+                        easy.mark_checkpoint_pending(false);
+                    }
+                    catch (const std::exception& error)
+                    {
+                        lgo::log_file("Checkpoint flush on pause failed: " + std::string{error.what()} +
+                            " " + easy.error_context() + "\n");
+                        easy.mark_checkpoint_pending(true);
+                        easy.m_suspended = true;
+                    }
+                }
+            }
+            else
+            {
+                easy.m_suspended = !easy.cancelled();
+            }
             m_ready.emplace(*entry);
             entry = m_waiting.erase(entry);
             continue;
@@ -112,6 +147,27 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
         if (!easy.runnable())
         {
             ++entry;
+            continue;
+        }
+        if (easy.has_pending_checkpoint())
+        {
+            try
+            {
+                easy.flush_confirmed();
+                easy.checkpoint();
+                easy.mark_checkpoint_pending(false);
+                m_ready.emplace(*entry);
+                entry = m_waiting.erase(entry);
+            }
+            catch (const std::exception& error)
+            {
+                lgo::log_file("Checkpoint retry failed: " + std::string{error.what()} +
+                    " " + easy.error_context() + "\n");
+                if (!easy.m_control)
+                    throw;
+                easy.m_control->fail(error.what());
+                ++entry;
+            }
             continue;
         }
         try
@@ -123,6 +179,11 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
                 continue;
             }
             if (!easy.prepare())
+            {
+                ++entry;
+                continue;
+            }
+            if (!easy.acquire_dispatch_slot())
             {
                 ++entry;
                 continue;
@@ -139,7 +200,16 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
             continue;
         }
         curl_easy_multi_access_t::response_code_get(easy) = 0;
-        api_curlm(curl_multi_add_handle(m_interface, *entry));
+        curl_easy_multi_access_t::curl_result_get(easy) = CURLE_OK;
+        try
+        {
+            api_curlm(curl_multi_add_handle(m_interface, *entry));
+        }
+        catch (...)
+        {
+            easy.release_dispatch_slot(false, false);
+            throw;
+        }
         m_active.emplace(*entry);
         entry = m_waiting.erase(entry);
     }
@@ -158,35 +228,40 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
             {
                 case CURLMSG_DONE:
                 {
-                    std::unique_ptr<curl_easy_t>& easy_ptr{ m_added[message->easy_handle] };
+                    CURL* const easy_handle{ message->easy_handle };
+                    const CURLcode curl_result{ message->data.result };
+                    std::unique_ptr<curl_easy_t>& easy_ptr{ m_added[easy_handle] };
+                    curl_easy_multi_access_t::curl_result_get(*easy_ptr) = curl_result;
                     bool successful{ true };
                     bool handle_removed{ false };
                     try
                     {
                         // A task-owned socket shutdown may have woken Schannel.
                         // Detach before interpreting the intentional abort.
-                        if (easy_ptr->cancelled() || (message->data.result != CURLE_OK && easy_ptr->interrupted()))
+                        if (easy_ptr->cancelled() || (curl_result != CURLE_OK && easy_ptr->interrupted()))
                         {
-                            curl_multi_remove_handle(m_interface, message->easy_handle);
+                            curl_multi_remove_handle(m_interface, easy_handle);
                             handle_removed = true;
+                            easy_ptr->release_dispatch_slot(false, false);
                             easy_ptr->m_suspended = !easy_ptr->cancelled();
-                            if (easy_ptr->m_suspended) easy_ptr->curl_easy_t::resume();
-                            m_active.erase(message->easy_handle);
-                            m_ready.emplace(message->easy_handle);
+                            if (easy_ptr->m_suspended) easy_ptr->suspend_sync_pending();
+                            m_active.erase(easy_handle);
+                            m_ready.emplace(easy_handle);
                             break;
                         }
-                        api_curl(message->data.result);
-                        curl_multi_remove_handle(m_interface, message->easy_handle);
+                        api_curl(curl_result);
+                        curl_multi_remove_handle(m_interface, easy_handle);
                         handle_removed = true;
                         api_curl
                         (
                             curl_easy_getinfo
                             (
-                                message->easy_handle,
+                                easy_handle,
                                 CURLINFO_RESPONSE_CODE,
                                 &curl_easy_multi_access_t::response_code_get(*easy_ptr)
                             )
                         );
+                        curl_easy_multi_access_t::capture_response_metadata(*easy_ptr);
                         easy_ptr->log_http_response();
                         easy_ptr->parse();
                     }
@@ -195,35 +270,73 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
                         successful = false;
                         if (!handle_removed)
                         {
-                            curl_multi_remove_handle(m_interface, message->easy_handle);
+                            curl_multi_remove_handle(m_interface, easy_handle);
                         }
                         lgo::log_file(e.message() + " " + easy_ptr->error_context() + "\n");
                     }
-                    if (cancelled && cancelled->load()) return failed_count;
-                    m_active.erase(message->easy_handle);
+                    if (cancelled && cancelled->load())
+                    {
+                        easy_ptr->release_dispatch_slot(false, false);
+                        return failed_count;
+                    }
+                    m_active.erase(easy_handle);
                     if (easy_ptr->cancelled())
                     {
-                        m_ready.emplace(message->easy_handle);
+                        easy_ptr->release_dispatch_slot(false, false);
+                        m_ready.emplace(easy_handle);
                         break;
                     }
-                    if (successful && easy_ptr->valid())
+                    const bool req_valid{ successful && easy_ptr->valid() };
+                    const bool record_feedback{ req_valid || !easy_ptr->interrupted() };
+                    easy_ptr->release_dispatch_slot(req_valid, record_feedback);
+                    if (req_valid)
                     {
-                        easy_ptr->checkpoint();
-                        m_ready.emplace(message->easy_handle);
+                        try
+                        {
+                            easy_ptr->flush_confirmed();
+                            easy_ptr->checkpoint();
+                            easy_ptr->mark_checkpoint_pending(false);
+                            m_ready.emplace(easy_handle);
+                        }
+                        catch (const std::exception& error)
+                        {
+                            lgo::log_file(
+                                "Checkpoint persistence failed: " + std::string{error.what()} +
+                                " " + easy_ptr->error_context() + "\n");
+                            if (!easy_ptr->m_control)
+                                throw;
+                            easy_ptr->mark_checkpoint_pending(true);
+                            easy_ptr->m_control->fail(error.what());
+                            m_waiting.emplace(easy_handle);
+                            ++failed_count;
+                        }
                     }
                     else if (easy_ptr->interrupted())
                     {
                         easy_ptr->m_suspended = true;
-                        easy_ptr->curl_easy_t::resume();
-                        m_ready.emplace(message->easy_handle);
+                        easy_ptr->suspend_sync_pending();
+                        m_ready.emplace(easy_handle);
                     }
                     else
                     {
+                        if (successful)
+                        {
+                            try
+                            {
+                                easy_ptr->flush_confirmed();
+                            }
+                            catch (const std::exception& error)
+                            {
+                                lgo::log_file(
+                                    "Partial confirmation flush failed: " + std::string{error.what()} +
+                                    " " + easy_ptr->error_context() + "\n");
+                            }
+                        }
                         // curl's static error text contains no request data. Keep it
                         // with the failure so nested OAuth retries retain the cause.
                         const auto reason = successful ? easy_ptr->failure_reason() :
                             std::format("Network connection failed (curl {}: {}).",
-                                static_cast<int>(message->data.result), curl_easy_strerror(message->data.result));
+                                static_cast<int>(curl_result), curl_easy_strerror(curl_result));
                         lgo::log_file
                         (
                             "A transfer failed in curl_multi_t::run:\n"
@@ -233,7 +346,7 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
                             "\n" + reason + "\n"
                         );
                         easy_ptr->failed(reason);
-                        m_waiting.emplace(message->easy_handle);
+                        m_waiting.emplace(easy_handle);
                         ++failed_count;
                     }
                     break;
@@ -271,6 +384,11 @@ auto curl_multi_t::poll(int timeout_ms) -> void
 {
     api_curlm(curl_multi_poll(m_interface, nullptr, 0, timeout_ms, nullptr));
     return;
+}
+
+auto curl_multi_t::wakeup() -> void
+{
+    if (m_interface) api_curlm(curl_multi_wakeup(m_interface));
 }
 
 auto curl_multi_t::ready_nonempty() -> bool

@@ -51,10 +51,12 @@ namespace lgo
             m_rect.content_get_size(),
             size_1D{ 0x10 },
             font_preference_t::default_get(),
-            std_white,
+            theme_text,
             alignment_2D{ alignment_x::center, alignment_y::center }
         }
-    {}
+    {
+        apply_visual_state();
+    }
 
     auto button_classic_impl_t::get_pos() const -> pos_2D
     {
@@ -98,41 +100,122 @@ namespace lgo
         return m_rect.depth_range_get();
     }
 
+    auto button_classic_impl_t::apply_visual_state() -> void
+    {
+        struct style_palette_t
+        {
+            color_t rest_bg, rest_border, rest_text;
+            color_t hover_bg, hover_border, hover_text;
+            color_t press_bg, press_border, press_text;
+            color_t dis_bg, dis_border, dis_text;
+        };
+        static const style_palette_t palettes[]
+        {
+            // secondary
+            {
+                theme_surface_elevated, theme_border, theme_text,
+                theme_surface_hover, theme_accent_hover, theme_text,
+                theme_primary_bg, theme_accent_hover, std_white,
+                theme_surface, theme_border, theme_text_muted
+            },
+            // primary
+            {
+                theme_primary_bg, theme_primary_hover, std_white,
+                theme_primary_hover, theme_accent_hover, std_white,
+                theme_primary_active, theme_accent_hover, std_white,
+                color_from_srgb(24, 48, 84), theme_border, theme_text_muted
+            },
+            // danger
+            {
+                theme_danger_bg, theme_danger, color_from_srgb(255, 161, 152),
+                theme_danger_hover, color_from_srgb(255, 123, 114), std_white,
+                color_from_srgb(182, 35, 36), std_white, std_white,
+                theme_surface, theme_border, theme_text_muted
+            }
+        };
+        const auto& p{ palettes[static_cast<std::size_t>(m_style)] };
+        if (!m_button_enabled)
+        {
+            m_rect.content_set_color(p.dis_bg);
+            m_rect.border_set_color(p.dis_border);
+            m_text.set_color(p.dis_text);
+        }
+        else if (m_pressed)
+        {
+            m_rect.content_set_color(p.press_bg);
+            m_rect.border_set_color(p.press_border);
+            m_text.set_color(p.press_text);
+        }
+        else if (m_hovered)
+        {
+            m_rect.content_set_color(p.hover_bg);
+            m_rect.border_set_color(p.hover_border);
+            m_text.set_color(p.hover_text);
+        }
+        else
+        {
+            m_rect.content_set_color(p.rest_bg);
+            m_rect.border_set_color(p.rest_border);
+            m_text.set_color(p.rest_text);
+        }
+    }
+
+    auto button_classic_impl_t::set_style(button_style_t style) -> void
+    {
+        std::unique_lock lock{ m_mutex };
+        m_style = style;
+        apply_visual_state();
+    }
+
+    auto button_classic_impl_t::set_text(std::string display_text) -> void
+    {
+        std::unique_lock lock{ m_mutex };
+        m_text.set_text(std::move(display_text));
+        m_text.set_pos(m_rect.content_get_pos());
+    }
+
     auto button_classic_impl_t::button_enabled(bool enabled) -> void
     {
-        m_rect.content_set_color(std_black);
-        m_rect.border_set_color(enabled ? std_white : std_dark_gray);
-        m_text.set_color(enabled ? std_white : std_dark_gray);
+        std::unique_lock lock{ m_mutex };
+        m_button_enabled = enabled;
+        if (!enabled)
+        {
+            m_hovered = false;
+            m_pressed = false;
+        }
+        apply_visual_state();
     }
 
     auto button_classic_impl_t::button_move(pos_2D) -> void
     {
-        m_rect.border_set_color(std_yellow);
-        m_text.set_color(std_yellow);
+        std::unique_lock lock{ m_mutex };
+        m_hovered = true;
+        apply_visual_state();
         return;
     }
 
     auto button_classic_impl_t::button_leave() -> void
     {
-        m_rect.border_set_color(std_white);
-        m_rect.content_set_color(std_black);
-        m_text.set_color(std_white);
+        std::unique_lock lock{ m_mutex };
+        m_hovered = false;
+        m_pressed = false;
+        apply_visual_state();
         return;
     }
 
     auto button_classic_impl_t::button_left_click(pos_2D) -> void
     {
-        m_rect.border_set_color(std_white);
-        m_rect.content_set_color(std_white);
-        m_text.set_color(std_black);
+        std::unique_lock lock{ m_mutex };
+        m_pressed = true;
+        apply_visual_state();
         return;
     }
 
     auto button_classic_impl_t::button_left_release(pos_2D) -> void
     {
-        m_rect.border_set_color(std_yellow);
-        m_rect.content_set_color(std_black);
-        m_text.set_color(std_yellow);
+        std::unique_lock lock{ m_mutex };
+        m_pressed = false;
+        apply_visual_state();
         return;
     }
 
@@ -160,9 +243,9 @@ namespace lgo
     }
 
     size_2D button_classic_std_impl_t::size{ std_sideways.x, std_forward.x };
-    color_t button_classic_std_impl_t::content_color{ std_black };
-    size_1D button_classic_std_impl_t::border_size{ std_line_size };
-    color_t button_classic_std_impl_t::border_color{ std_white };
+    color_t button_classic_std_impl_t::content_color{ theme_surface_elevated };
+    size_1D button_classic_std_impl_t::border_size{ 0x1 };
+    color_t button_classic_std_impl_t::border_color{ theme_border };
     size_1D button_classic_std_impl_t::margin{ std_margin };
 
     button_classic_std_impl_t::button_classic_std_impl_t
@@ -183,7 +266,7 @@ namespace lgo
             display_text,
             size,
             content_color,
-            size_1D{ 0x2 },
+            size_1D{ border_size },
             border_color
         }
     {}

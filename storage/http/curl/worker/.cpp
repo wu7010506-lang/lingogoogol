@@ -26,6 +26,7 @@ struct curl_multi_worker_t::implementation_t
     std::exception_ptr error;
     std::uint64_t failures{};
     std::atomic_bool stopping{};
+    CURLM* active_poll_multi{};
 
     std::mutex sockets_mutex;
     std::map<SOCKET, std::shared_ptr<request_control_t>> sockets;
@@ -118,7 +119,13 @@ struct curl_multi_worker_t::implementation_t
                 std::deque<std::unique_ptr<curl_easy_t>> additions;
                 {
                     std::unique_lock lock{ mutex };
-                    if (active.empty()) changed.wait(lock, [this] { return stopping || !pending.empty(); });
+                    if (active.empty())
+                    {
+                        if (multis.empty())
+                            changed.wait(lock, [this] { return stopping || !pending.empty(); });
+                        else
+                            changed.wait_for(lock, std::chrono::seconds{ 5 }, [this] { return stopping || !pending.empty(); });
+                    }
                     additions.swap(pending);
                 }
                 if (stopping) break;
@@ -172,6 +179,58 @@ struct curl_multi_worker_t::implementation_t
                     return !std::ranges::any_of(multis,
                         [&](const auto& group) { return group.first.first == entry.first; });
                 });
+                if (!active.empty())
+                {
+                    curl_multi_t* poll_target{};
+                    {
+                        std::unique_lock lock{ mutex };
+                        failures += failed;
+                        for (auto [key, bytes] : snapshot) progress[key] = bytes;
+                        while (!results.empty())
+                        {
+                            completed.push_back(std::move(results.front()));
+                            results.pop_front();
+                        }
+                        if (!stopping && pending.empty())
+                        {
+                            curl_multi_t* unique_active_multi{};
+                            std::size_t active_multi_count{};
+                            for (const auto& [k, m] : active)
+                            {
+                                if (m != unique_active_multi)
+                                {
+                                    if (active_multi_count == 0) unique_active_multi = m;
+                                    ++active_multi_count;
+                                    if (active_multi_count > 1) break;
+                                }
+                            }
+                            if (active_multi_count == 1 && unique_active_multi)
+                            {
+                                poll_target = unique_active_multi;
+                                active_poll_multi = poll_target->interface_get();
+                            }
+                            else
+                            {
+                                changed.wait_for(lock, std::chrono::milliseconds{ 5 },
+                                    [this] { return stopping || !pending.empty(); });
+                            }
+                        }
+                    }
+                    if (poll_target)
+                    {
+                        struct poll_guard_t
+                        {
+                            implementation_t& self;
+                            ~poll_guard_t()
+                            {
+                                std::unique_lock lock{ self.mutex };
+                                self.active_poll_multi = nullptr;
+                            }
+                        } guard{ *this };
+                        poll_target->poll(20);
+                    }
+                }
+                else
                 {
                     std::unique_lock lock{ mutex };
                     failures += failed;
@@ -181,10 +240,6 @@ struct curl_multi_worker_t::implementation_t
                         completed.push_back(std::move(results.front()));
                         results.pop_front();
                     }
-                    // Avoid busy spinning while connections are waiting, but wake
-                    // promptly for new requests and shutdown. GUI polling never waits.
-                    if (!active.empty()) changed.wait_for(lock, std::chrono::milliseconds{ 5 },
-                        [this] { return stopping || !pending.empty(); });
                 }
             }
         }
@@ -204,6 +259,7 @@ struct curl_multi_worker_t::implementation_t
             // Serialize with the idle wait predicate so shutdown cannot lose its wakeup.
             std::unique_lock lock{ mutex };
             stopping = true;
+            if (active_poll_multi) curl_multi_wakeup(active_poll_multi);
         }
         {
             std::unique_lock lock{ sockets_mutex };
@@ -234,6 +290,7 @@ auto curl_multi_worker_t::submit(std::unique_ptr<curl_easy_t> easy) -> void
     m_impl->controls[easy->interface_get()] = easy->m_control;
     m_impl->progress.emplace(easy->interface_get(), 0);
     m_impl->pending.push_back(std::move(easy));
+    if (m_impl->active_poll_multi) curl_multi_wakeup(m_impl->active_poll_multi);
     lock.unlock();
     m_impl->changed.notify_one();
 }
@@ -287,6 +344,10 @@ auto curl_multi_worker_t::interrupt() -> void
     // pause/cancel shuts down only the sockets registered with that control.
     for (const auto& [socket, control] : m_impl->sockets)
         ::shutdown(socket, SD_BOTH);
+    {
+        std::lock_guard mlock{m_impl->mutex};
+        if (m_impl->active_poll_multi) curl_multi_wakeup(m_impl->active_poll_multi);
+    }
     m_impl->changed.notify_all();
 }
 auto curl_multi_worker_t::pending(const std::shared_ptr<request_control_t> &control) const -> bool

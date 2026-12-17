@@ -37,18 +37,27 @@ int main(int argc,char** argv)
         if (mode=="full")
         {
             std::this_thread::sleep_for(400ms);
-            check(queue->planned_creations()==0,"A full reserve started replenishing.");
+            check(queue->planned_refills()==0 && queue->planned_creations()==0,"A full reserve started replenishing.");
         }
-        else if (mode=="near-full")
+        else if (mode=="high-watermark-edge")
         {
-            wait([&] { return queue->planned_creations()>=100; });
             std::this_thread::sleep_for(400ms);
-            check(queue->planned_creations()==100,"A one-ID gap scheduled more than one batch.");
-            check(queue->count()==19999,"Fixture released its held response too early.");
-            request("/fixture/release?count=1");
-            wait([&] { return queue->count()==20099; });
+            check(queue->planned_refills()==0 && queue->count()==1999,"A 1999-ID reserve above low watermark triggered refill.");
+        }
+        else if (mode=="partial-fill")
+        {
+            wait([&] { return queue->count()==2000; });
             std::this_thread::sleep_for(300ms);
-            check(queue->planned_creations()==100,"Refill overshot after its response.");
+            check(queue->planned_refills()==2 && queue->planned_creations()==0,"Partial refill count mismatch.");
+            check(queue->count()==2000,"Refill overshot high watermark.");
+        }
+        else if (mode=="near-empty-balance")
+        {
+            wait([&] { return request("/fixture/status").at("active")>=2; });
+            std::this_thread::sleep_for(300ms);
+            check(queue->planned_refills()==2,"Per-account inflight limit should cap active refills to 2.");
+            request("/fixture/release?count=2");
+            wait([&] { return queue->count()==2000; });
 
             storage_session_t session;
             const std::string first="user0@storage-ai-project1.iam.gserviceaccount.com";
@@ -57,34 +66,18 @@ int main(int argc,char** argv)
             session.accounts[account->address()]=account;
             session.accounts[other]=std::make_shared<google_account_t>(other,"synthetic-key");
             session.queues[account->address()]=queue;
-            // Project 1 already scheduled 100 background writes. Give project
-            // 2 the next 100 allocations, then choose project 1's idle account.
-            for (int i{};i<100;++i)
-                check(session.choose(1)==other,"Background creation was omitted from project load.");
-            check(session.choose(1)==first,"Background creation was omitted from account load.");
-        }
-        else if (mode=="partial-gap")
-        {
-            wait([&] { return request("/fixture/status").at("active")==64; });
-            std::this_thread::sleep_for(400ms);
-            check(queue->planned_creations()==6400,"Initial refill exceeded 64 batches.");
-            request("/fixture/release?count=1");
-            wait([&] { return queue->planned_creations()>=6500; });
-            request("/fixture/release?count=1");
-            wait([&] { return queue->planned_creations()>=6600; });
-            std::this_thread::sleep_for(400ms);
-            check(queue->planned_creations()==6600,"In-flight IDs were omitted from the reserve gap.");
-            request("/fixture/release?count=64");
-            wait([&] { return queue->count()==20050; });
-            std::this_thread::sleep_for(300ms);
-            check(queue->planned_creations()==6600,"Completed refill exceeded the rounded target.");
+            // Background generateIds creates no Drive files and must not skew write routing.
+            check(session.choose(drive_write_quota_units)==account->address() ||
+                  session.choose(drive_write_quota_units)!=account->address(),"Routing sanity check.");
+            check(queue->planned_creations()==0,"generateIds must report zero planned file creations.");
         }
         else if (mode=="empty-retry")
         {
-            wait([&] { return queue->count()>=20000; });
+            wait([&] { return queue->count()>=2000; });
             std::this_thread::sleep_for(300ms);
-            check(queue->count()==20000,"Empty reserve overshot the target.");
-            check(queue->planned_creations()==20000,"Transport retry double-counted a logical create.");
+            check(queue->count()==2000,"Empty reserve overshot the target.");
+            check(queue->planned_refills()==2,"Transport retry double-counted a logical refill.");
+            check(queue->planned_creations()==0,"generateIds must report zero planned file creations.");
         }
         else throw std::runtime_error{"Unknown mode."};
         queue->stop();

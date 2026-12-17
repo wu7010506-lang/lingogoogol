@@ -13,6 +13,7 @@ target_sources(
         progress.cpp
         preparation.cpp
         request.cpp
+        pipeline.cpp
 )
 
 target_link_libraries(

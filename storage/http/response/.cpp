@@ -58,6 +58,24 @@ auto http_response_t::header_get(std::string name) const -> std::string
     return m_header.at(name);
 }
 
+auto http_response_t::header_find(std::string_view name) const -> std::optional<std::string>
+{
+    auto ascii_iequal = [](std::string_view a, std::string_view b)
+    {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i{}; i < a.size(); ++i)
+        {
+            const auto ca{ (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i] };
+            const auto cb{ (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i] };
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+    for (const auto& [k, v] : m_header)
+        if (ascii_iequal(k, name)) return v;
+    return std::nullopt;
+}
+
 auto http_response_t::body_get() const -> std::string
 {
     return m_body;
