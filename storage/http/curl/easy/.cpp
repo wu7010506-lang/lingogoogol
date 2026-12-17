@@ -226,6 +226,13 @@ auto curl_easy_t::configure_transport() -> void
         api_curl(curl_easy_setopt(m_interface, CURLOPT_HTTP_VERSION,
             static_cast<long>(CURL_HTTP_VERSION_1_1)));
     }
+    // Contents are Base64, so compression saves a quarter of the line. Google requires
+    // both the header and a user agent that contains "gzip".
+    if (version && (version->features & CURL_VERSION_LIBZ) != 0)
+    {
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_ACCEPT_ENCODING, "gzip"));
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_USERAGENT, "lingogoogol (gzip)"));
+    }
     api_curl(curl_easy_setopt(m_interface, CURLOPT_TCP_KEEPALIVE, 1L));
     api_curl(curl_easy_setopt(m_interface, CURLOPT_TCP_KEEPIDLE, 30L));
     api_curl(curl_easy_setopt(m_interface, CURLOPT_TCP_KEEPINTVL, 15L));

@@ -16,6 +16,8 @@ constexpr auto CURLVERSION_NOW_export{ CURLVERSION_NOW };
 #undef CURLVERSION_NOW
 constexpr auto CURL_VERSION_HTTP2_export{ CURL_VERSION_HTTP2 };
 #undef CURL_VERSION_HTTP2
+constexpr auto CURL_VERSION_LIBZ_export{ CURL_VERSION_LIBZ };
+#undef CURL_VERSION_LIBZ
 constexpr auto CURL_HTTP_VERSION_1_1_export{ CURL_HTTP_VERSION_1_1 };
 #undef CURL_HTTP_VERSION_1_1
 constexpr auto CURL_HTTP_VERSION_2TLS_export{ CURL_HTTP_VERSION_2TLS };
@@ -88,6 +90,7 @@ export
     constexpr auto CURL_SOCKET_BAD{ CURL_SOCKET_BAD_export };
     constexpr auto CURLVERSION_NOW{ CURLVERSION_NOW_export };
     constexpr auto CURL_VERSION_HTTP2{ CURL_VERSION_HTTP2_export };
+    constexpr auto CURL_VERSION_LIBZ{ CURL_VERSION_LIBZ_export };
     constexpr auto CURL_HTTP_VERSION_1_1{ CURL_HTTP_VERSION_1_1_export };
     constexpr auto CURL_HTTP_VERSION_2TLS{ CURL_HTTP_VERSION_2TLS_export };
     constexpr auto CURLPIPE_MULTIPLEX{ CURLPIPE_MULTIPLEX_export };
