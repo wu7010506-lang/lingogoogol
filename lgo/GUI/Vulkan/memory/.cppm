@@ -1,5 +1,7 @@
 export module lgo.GUI.Vulkan:memory;
 
+import std;
+
 import external.Vulkan;
 
 export namespace lgo

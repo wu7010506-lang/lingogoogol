@@ -317,6 +317,7 @@ namespace
         response_t response;
         // Keep curl verbose output disabled; opt-in diagnostics below redact credentials.
         curl_easy_setopt(easy.get(),CURLOPT_URL,url.c_str());
+        if (const auto* certificates = curl_ca_bundle()) curl_easy_setopt(easy.get(),CURLOPT_CAINFO,certificates);
         curl_easy_setopt(easy.get(),CURLOPT_HTTPHEADER,list);
         curl_easy_setopt(easy.get(),CURLOPT_CONNECTTIMEOUT,15L);
         curl_easy_setopt(easy.get(),CURLOPT_TIMEOUT,45L);

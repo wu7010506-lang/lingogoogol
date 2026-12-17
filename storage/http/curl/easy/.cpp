@@ -56,6 +56,14 @@ namespace
     }
 }
 
+auto curl_ca_bundle() -> const char*
+{
+    // Relative to the directory of the program, which does not change while it runs.
+    static constexpr auto path = "certs/ca-bundle.crt";
+    static const bool present = [] { std::error_code error; return std::filesystem::is_regular_file(path, error); }();
+    return present ? path : nullptr;
+}
+
 auto http_error_log_codes_set(std::set<long> codes) -> void
 {
     std::lock_guard lock{http_log_mutex};
@@ -225,6 +233,8 @@ auto curl_easy_t::configure_transport() -> void
 {
     if (!m_interface) throw std::runtime_error{"Cannot create curl handle."};
     curl_easy_reset(m_interface);
+    if (const auto* certificates = curl_ca_bundle())
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_CAINFO, certificates));
 	api_curl(curl_easy_setopt(m_interface, CURLOPT_READFUNCTION, &curl_easy_t::read_callback));
 	api_curl(curl_easy_setopt(m_interface, CURLOPT_READDATA, static_cast<void*>(m_read.get())));
     api_curl(curl_easy_setopt(m_interface, CURLOPT_SEEKFUNCTION, &curl_easy_t::seek_callback));

@@ -1,5 +1,7 @@
 export module lgo.GUI.Vulkan:descriptor_set_layout;
 
+import std;
+
 import external.Vulkan;
 
 export namespace lgo

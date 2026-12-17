@@ -22,6 +22,10 @@ export
         std::chrono::system_clock::time_point now = std::chrono::system_clock::now())
         -> std::optional<std::chrono::seconds>;
 
+    // The certificates beside the program, for a TLS library that does not use those of
+    // Windows. Nothing: the library knows where to look.
+    auto curl_ca_bundle() -> const char*;
+
     // Process-wide diagnostics also apply to transfers already running on workers.
     auto http_error_log_codes_set(std::set<long> codes) -> void;
     auto http_error_log_matches(long code) -> bool;

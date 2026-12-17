@@ -1,5 +1,7 @@
 export module lgo.GUI.Vulkan:pipeline_state;
 
+import std;
+
 import external.Vulkan;
 
 import :shader;
