@@ -51,6 +51,10 @@ if(LGO_BUILD_CONTENT_TESTS)
     target_link_libraries(stage7-journal-gc-test PRIVATE common lgo.GUI.misc storage.kernel storage.google storage.http storage.state storage.encode external.curl external.OpenSSL lgo.io ws2_32)
     add_test(NAME stage7-journal-gc COMMAND stage7-journal-gc-test)
 
+    add_executable(transfer-engine-test "${PROJECT_SOURCE_DIR}/tests/transfer_engine.cpp")
+    target_link_libraries(transfer-engine-test PRIVATE common lgo.GUI.misc storage.kernel storage.google storage.http storage.state storage.encode external.curl external.OpenSSL lgo.io ws2_32)
+    add_test(NAME transfer-engine COMMAND transfer-engine-test)
+
     # Throughput under realistic service times; run by tests/bench/run_bench.py, not by ctest.
     add_executable(bench-pipeline "${PROJECT_SOURCE_DIR}/tests/bench/bench_pipeline.cpp")
     target_link_libraries(bench-pipeline PRIVATE common lgo.GUI.misc storage.kernel storage.google storage.http storage.state storage.encode external.curl external.OpenSSL lgo.io ws2_32 psapi winmm)

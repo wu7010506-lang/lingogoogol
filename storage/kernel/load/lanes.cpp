@@ -4,8 +4,13 @@ import storage.google;
 
 auto ranges_contain(const index_ranges_t& ranges, std::uint64_t value) -> bool
 {
-    const auto next = std::ranges::upper_bound(ranges, value, {}, &index_ranges_t::value_type::first);
-    return next != ranges.begin() && value < std::prev(next)->second;
+    return ranges_contain(ranges, value, value + 1);
+}
+
+auto ranges_contain(const index_ranges_t& ranges, std::uint64_t first, std::uint64_t last) -> bool
+{
+    const auto next = std::ranges::upper_bound(ranges, first, {}, &index_ranges_t::value_type::first);
+    return next != ranges.begin() && last <= std::prev(next)->second;
 }
 
 auto ranges_count(const index_ranges_t& ranges) -> std::uint64_t

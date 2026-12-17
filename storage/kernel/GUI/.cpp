@@ -793,27 +793,7 @@ namespace
             [weak]
             {
                 if (auto task{weak.lock()})
-                {
-                    if (auto download{std::dynamic_pointer_cast<download_task_t>(task)})
-                    {
-                        download_retry_files(*download);
-                    }
-                    task->pause(false);
-                    if (task->m_session)
-                    {
-                        std::vector<std::shared_ptr<blob_queue_t>> gen_q, leg_q;
-                        task->m_session->snapshot_queues(gen_q, leg_q);
-                        for (const auto& queue : gen_q) queue->retry();
-                        for (const auto& queue : leg_q) queue->retry();
-                    }
-                    task->m_control->retry();
-                    if (task->m_preparation_failed && task->m_retry_prepare)
-                    {
-                        task->m_preparation_failed = false;
-                        if (task->m_state) schedule_preparation(*task->m_state, task);
-                        else task->m_retry_prepare();
-                    }
-                }
+                    retry_task(task);
             },
             "重試", lgo::std_white, lgo::size_1D{32});
         task->m_retry_button->hide();
@@ -1027,6 +1007,27 @@ auto begin_upload_batch(load_state_t* state, std::shared_ptr<storage_session_t> 
                        });
     };
     schedule_preparation(*state, task);
+}
+
+auto retry_task(const std::shared_ptr<load_task_t>& task) -> void
+{
+    if (const auto download{std::dynamic_pointer_cast<download_task_t>(task)})
+        download_retry_files(*download);
+    task->pause(false);
+    if (task->m_session)
+    {
+        std::vector<std::shared_ptr<blob_queue_t>> gen_q, leg_q;
+        task->m_session->snapshot_queues(gen_q, leg_q);
+        for (const auto& queue : gen_q) queue->retry();
+        for (const auto& queue : leg_q) queue->retry();
+    }
+    task->m_control->retry();
+    if (task->m_preparation_failed && task->m_retry_prepare)
+    {
+        task->m_preparation_failed = false;
+        if (task->m_state) schedule_preparation(*task->m_state, task);
+        else task->m_retry_prepare();
+    }
 }
 
 auto begin_task(load_state_t* state, std::shared_ptr<storage_session_t> session, std::string kind,

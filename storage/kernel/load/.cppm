@@ -105,6 +105,7 @@ export
     // a few of them describe any number of finished pieces.
     using index_ranges_t = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     auto ranges_contain(const index_ranges_t& ranges, std::uint64_t value) -> bool;
+    auto ranges_contain(const index_ranges_t& ranges, std::uint64_t first, std::uint64_t last) -> bool;
     auto ranges_count(const index_ranges_t& ranges) -> std::uint64_t;
     auto ranges_add(index_ranges_t& ranges, std::uint64_t value) -> void;
 

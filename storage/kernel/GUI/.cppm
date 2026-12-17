@@ -172,6 +172,8 @@ export {
                               std::shared_ptr<task_journal_t> journal = {}) -> void;
     auto begin_task(load_state_t* state, std::shared_ptr<storage_session_t> session, std::string kind,
                     std::string path, std::string pos, std::shared_ptr<task_journal_t> journal = {}) -> void;
+    // The user wants a failed task to go on.
+    auto retry_task(const std::shared_ptr<load_task_t>& task) -> void;
     auto begin_upload_batch(load_state_t* state, std::shared_ptr<storage_session_t> session,
                             std::vector<std::string> paths, std::string pos,
                             std::shared_ptr<task_journal_t> journal = {}) -> void;

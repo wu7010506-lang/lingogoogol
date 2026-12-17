@@ -30,7 +30,7 @@ import storage.state;
 //
 // A file bears a temporary name until every byte of it is on the disk. Whatever exists
 // under its final name is complete, also after a crash, and needs no record. The journal
-// only knows which chunks of an unfinished file are on the disk. Both are known for sure
+// only knows which contents of a large unfinished file are on the disk. Both hold for sure
 // after a flush and never before. When the disk reports an error, the task therefore
 // starts again from what has been recorded, instead of trusting what it has written.
 namespace
@@ -295,8 +295,8 @@ namespace
         bool entered{};                      // counted in the totals of the task
         std::uint64_t left{};                // chunks that are neither written nor lost
         std::uint64_t lost{};                // chunks that Google does not have
-        std::vector<std::uint64_t> written;  // chunks that have not been flushed
-        index_ranges_t done;                 // chunks that are on the disk
+        std::vector<std::uint64_t> written;  // contents that have not been flushed
+        index_ranges_t done;                 // contents that are on the disk
         bool dirty{}, recorded{}, flushing{};
         clock_type::time_point flushed{};
         std::atomic_bool broken{};           // given up in this attempt, ignore its answers
@@ -308,13 +308,22 @@ namespace
         auto chunks() const -> std::uint64_t { return divide_up(size, chunk_span); }
         auto chunk_size(std::uint64_t index) const -> std::uint64_t
         { return std::min(chunk_span, size - index * chunk_span); }
+        auto contents() const -> std::uint64_t { return divide_up(size, content_span); }
+        auto chunk_done(std::uint64_t index) const -> bool
+        {
+            const auto first = index * chunk_contents;
+            return ranges_contain(done, first, std::min(first + chunk_contents, contents()));
+        }
         // Chunks from `first` on that are not on the disk.
         auto undone(std::uint64_t first) const -> std::uint64_t
         {
-            auto result = chunks() - std::min(chunks(), first);
-            for (const auto& [begin, end] : done) result -= end - std::min(end, std::max(begin, first));
+            std::uint64_t result{};
+            for (auto index = first; index < chunks(); ++index) result += !chunk_done(index);
             return result;
         }
+        // Smaller files are downloaded again after an interruption. Recording every one of
+        // them would take longer.
+        auto recordable() const -> bool { return size > chunk_span; }
     };
 
     struct chunk_t
@@ -368,6 +377,7 @@ namespace
     {
         std::uint64_t raw{};
         std::size_t released{};  // contents that no longer count as planned
+        std::vector<std::pair<std::shared_ptr<file_t>, std::uint64_t>> contents;
         std::vector<std::shared_ptr<chunk_t>> chunks;
     };
 
@@ -465,7 +475,7 @@ struct download_run_t : std::enable_shared_from_this<download_run_t>
     auto handle(answer_t& answer, outcome_t& out) -> void;
     auto read_folder(object_t& at, const json& name, const json& entries) -> void;
     auto read_file(object_t& at, const json& name, const json& ids) -> void;
-    auto read_chunk(object_t& at, const json& name, const json& ids) -> void;
+    auto read_chunk(object_t& at, const json& name, const json& ids, outcome_t& out) -> void;
     auto write(object_t& at, const json& blob, outcome_t& out) -> void;
     auto reject(object_t object, const std::string& reason, outcome_t& out) -> void;
     auto refuse(const std::shared_ptr<file_t>& file, const disk_error_t& failure) -> void;
@@ -638,11 +648,11 @@ auto download_run_t::look(const file_t& file) const -> leftover_t
     try
     {
         if (record->second.at("size").get<std::uint64_t>() != file.size) return result;
-        auto done = record->second.at("chunks").get<index_ranges_t>();
+        auto done = record->second.at("done").get<index_ranges_t>();
         std::uint64_t end{};
         for (const auto& [first, last] : done)
         {
-            if (first < end || last <= first || last > file.chunks()) return result;
+            if (first < end || last <= first || last > file.contents()) return result;
             end = last;
         }
         result.done = std::move(done);
@@ -673,7 +683,7 @@ auto download_run_t::enter_locked(const std::shared_ptr<file_t>& file, const lef
         file->created = true;
         active.insert(file);
         for (const auto& [first, last] : file->done)
-            bytes_done += std::min(file->size, last * chunk_span) - std::min(file->size, first * chunk_span);
+            bytes_done += std::min(file->size, last * content_span) - std::min(file->size, first * content_span);
     }
     else bytes_unreserved += file->size;
     return true;
@@ -800,7 +810,7 @@ auto download_run_t::read_file(object_t& at, const json& name, const json& ids) 
         file.flushed = clock_type::now();
         if (!file.left) complete.push_back(at.file);
     }
-    std::erase_if(found, [&](const object_t& object) { return ranges_contain(file.done, object.index); });
+    std::erase_if(found, [&](const object_t& object) { return file.chunk_done(object.index); });
     for (auto& object : found)
         object.weight = static_cast<std::uint32_t>(divide_up(file.chunk_size(object.index), content_span));
     // Ask for the next page while there is still work from this one.
@@ -811,7 +821,7 @@ auto download_run_t::read_file(object_t& at, const json& name, const json& ids) 
     std::ranges::move(found, std::back_inserter(soon));
 }
 
-auto download_run_t::read_chunk(object_t& at, const json& name, const json& ids) -> void
+auto download_run_t::read_chunk(object_t& at, const json& name, const json& ids, outcome_t& out) -> void
 {
     const auto count = divide_up(at.file->chunk_size(at.index), content_span);
     if (ids.size() != count) throw std::runtime_error{"區塊索引與大小不符"};
@@ -819,13 +829,16 @@ auto download_run_t::read_chunk(object_t& at, const json& name, const json& ids)
     auto chunk = std::make_shared<chunk_t>();
     chunk->file = at.file;
     chunk->index = at.index;
-    chunk->left = ids.size();
     std::vector<object_t> found;
     found.reserve(ids.size());
     for (std::size_t i{}; i < ids.size(); ++i)
         found.push_back({.kind = kind_t::content, .weight = 1, .index = i, .id = ids[i].get<std::string>(),
                          .account = owner, .chunk = chunk});
     std::lock_guard lock{engine->mutex};
+    std::erase_if(found, [&](const object_t& object)
+        { return ranges_contain(at.file->done, at.index * chunk_contents + object.index); });
+    chunk->left = found.size();
+    out.released += at.weight - std::min<std::size_t>(at.weight, found.size());
     for (auto& object : found) ready_locked(std::move(object));
 }
 
@@ -839,6 +852,7 @@ auto download_run_t::write(object_t& at, const json& blob, outcome_t& out) -> vo
     if (raw.size() != size) throw std::runtime_error{"內容長度不符"};
     open(file)->write(chunk.index * chunk_span + offset, raw);
     out.raw += size;
+    if (file->recordable()) out.contents.emplace_back(file, chunk.index * chunk_contents + at.index);
     if (--chunk.left == 0) out.chunks.push_back(at.chunk);
 }
 
@@ -855,7 +869,7 @@ auto download_run_t::handle(answer_t& answer, outcome_t& out) -> void
     }
     const auto name = name_of(blob), list = list_of(blob);
     // The contents of a chunk take over its share of the plan.
-    if (at.kind == kind_t::chunk) return read_chunk(at, name, list);
+    if (at.kind == kind_t::chunk) return read_chunk(at, name, list, out);
     if (at.kind == kind_t::folder_page) read_folder(at, name, list);
     else read_file(at, name, list);
     out.released += at.weight;
@@ -950,20 +964,20 @@ auto download_run_t::close(file_t& file) -> std::shared_ptr<part_file_t>
     return std::exchange(file.part, nullptr);
 }
 
-// Afterwards the chunks that were written so far would survive a power failure.
+// Afterwards the contents that were written so far would survive a power failure.
 auto download_run_t::flush(const std::shared_ptr<file_t>& file, part_file_t& part) -> void
 {
-    std::vector<std::uint64_t> chunks;
+    std::vector<std::uint64_t> contents;
     {
         std::lock_guard lock{engine->mutex};
-        chunks.swap(file->written);
+        contents.swap(file->written);
     }
-    if (!chunks.empty()) part.flush();
+    if (!contents.empty()) part.flush();
     std::lock_guard lock{engine->mutex};
     file->flushing = false;
     file->flushed = clock_type::now();
-    for (const auto index : chunks) ranges_add(file->done, index);
-    if (!chunks.empty() && !std::exchange(file->dirty, true)) dirty.push_back(file);
+    for (const auto index : contents) ranges_add(file->done, index);
+    if (!contents.empty() && !std::exchange(file->dirty, true)) dirty.push_back(file);
 }
 
 // Forcing a small file to the disk takes longer than downloading it. Therefore each worker
@@ -1141,23 +1155,29 @@ auto download_run_t::work(job_t& job) -> void
         planned -= std::min(planned, out.released);
         bytes_done += out.raw;
         for (const auto& chunk : out.chunks)
+            if (!chunk->file->broken && --chunk->file->left == 0) complete.push_back(chunk->file);
+        for (const auto& [file, index] : out.contents)
         {
-            auto& file = *chunk->file;
-            if (file.broken) continue;
-            if (!chunk->incomplete) file.written.push_back(chunk->index);
-            if (--file.left == 0) complete.push_back(chunk->file);
-            else if (!file.flushing && !file.written.empty() && now - file.flushed >= 1s)
-            {
-                file.flushing = true;
-                due.push_back(chunk->file);
-            }
+            if (file->broken || !file->left) continue;  // given up or about to get its name
+            file->written.push_back(index);
+            if (file->flushing || now - file->flushed < 1s) continue;
+            file->flushing = true;
+            due.push_back(file);
         }
         plan_locked();
     }
     for (const auto& file : due)
     {
         if (stopped) return;
-        try { flush(file, *open(file)); }
+        const auto part = [&] { std::lock_guard lock{file->mutex}; return file->part; }();
+        if (!part)
+        {
+            // It has been closed in the meantime, and flushed or finished before that.
+            std::lock_guard lock{engine->mutex};
+            file->flushing = false;
+            continue;
+        }
+        try { flush(file, *part); }
         catch (const disk_error_t& failure) { refuse(file, failure); }
     }
     finish();
@@ -1223,7 +1243,7 @@ auto download_run_t::checkpoint() -> void
             file->dirty = false;
             if (!active.contains(file)) continue;  // finished in the meantime
             file->recorded = true;
-            change.fields.emplace_back("got:" + file->id, json{{"size", file->size}, {"chunks", file->done},
+            change.fields.emplace_back("got:" + file->id, json{{"size", file->size}, {"done", file->done},
                 {"path", lgo::path_utf8(file->path)}, {"lost", file->lost}});
         }
         dirty.clear();
