@@ -10,6 +10,29 @@ import storage.google.account;
 
 export
 {
+    // One request of a batch, encoded once on a preparation thread. With gzip the
+    // section is deflated on its own and ends on a byte boundary, so any subset of
+    // sections joins into one valid gzip body. Building and resending an envelope
+    // therefore never touches the content again.
+    struct google_batch_part_t
+    {
+        std::uint64_t id{};          // Content-ID, unique within this process
+        http_request_t head;         // the request without its body
+        std::shared_ptr<const std::string> wire;
+        std::uint32_t crc{};         // of the section before deflate
+        std::uint64_t size{};        // of the section before deflate
+        std::uint64_t body_begin{}, body_size{}; // within the section before deflate
+        bool deflated{};
+        std::uint64_t units{};
+        std::optional<blob_create_verify_t> verify;
+        // Decides whether an existing blob whose bytes differ from the request still
+        // holds the same data, for example because another zstd version compressed it.
+        bool (*equivalent)(std::string_view response, std::string_view request){};
+
+        auto body() const -> std::string;
+        auto request() const -> http_request_t;
+    };
+
     class google_batch_t: public google_easy_t
     {
     public:
@@ -36,6 +59,11 @@ export
         auto response_get(std::uint64_t id) -> http_response_t&;
         auto set_part_create_verify(std::uint64_t id, blob_create_verify_t verify) -> void;
         auto copy_part_from(const google_batch_t& source, std::uint64_t source_id) -> std::uint64_t;
+        // Thread-safe: uses no transport handle.
+        static auto part_make(http_request_t request, std::optional<blob_create_verify_t> verify = {},
+                              decltype(google_batch_part_t::equivalent) equivalent = nullptr)
+            -> std::shared_ptr<const google_batch_part_t>;
+        auto part_add(std::shared_ptr<const google_batch_part_t> part) -> std::uint64_t;
         // Opt in per part: replayed DELETEs can legitimately return 404. A
         // caller accepting missing GETs must still inspect their status.
         auto response_allow_missing(std::uint64_t id) -> void;
@@ -74,10 +102,13 @@ export
             create_verify_phase_t m_verify_phase{ create_verify_phase_t::none };
             bool m_verify_permanent_fail{};
             unsigned m_verify_404_attempts{};
+            std::shared_ptr<const google_batch_part_t> m_prepared{};
         };
 
         auto body_generate() -> void;
+        auto body_generate_prepared() -> bool;
         auto body_payload() -> std::string;
+        auto body_refresh() -> void;
         auto configure_direct_request(const http_request_t& request) -> void;
         auto evaluate_replay_journal() -> bool;
 
@@ -85,6 +116,8 @@ export
         std::string m_boundary{};
         std::uint64_t m_id_current{};
         std::string m_body{};
+        // Wire sections of the current body when it consists of prepared parts.
+        std::vector<std::shared_ptr<const std::string>> m_pieces{};
         bool m_auth_rejected{};
         bool m_direct{};
         bool m_gzip{};

@@ -31,25 +31,63 @@ namespace
         return account->appdata() ? "appDataFolder" : "drive";
     }
 
+    auto create_verify(std::string_view id, std::string space, const std::string& name_str,
+                       const std::string& content_str, bool durable_reservation) -> blob_create_verify_t
+    {
+        if (id.empty() || id == "null")
+            throw std::invalid_argument{ "Missing pre-generated blob ID." };
+        const auto name_sha = storage_digest(name_str);
+        const auto desc_sha = storage_digest(content_str);
+        const auto op_nonce = storage_digest(std::string{id} + "|" + name_sha + "|" + desc_sha).substr(0, 32);
+        return { std::string{id}, std::move(space), name_sha, desc_sha, op_nonce, durable_reservation };
+    }
+
     auto build_single_write_payload(const google_easy_t& ctx, std::string_view id,
                                     const std::string& name_str, const std::string& content_str,
                                     bool durable_reservation)
         -> std::pair<std::string, blob_create_verify_t>
     {
-        if (id.empty() || id == "null")
-            throw std::invalid_argument{ "Missing pre-generated blob ID." };
-        const auto space = account_space(ctx);
-        const auto name_sha = storage_digest(name_str);
-        const auto desc_sha = storage_digest(content_str);
-        const auto op_nonce = storage_digest(std::string{id} + "|" + name_sha + "|" + desc_sha).substr(0, 32);
+        auto verify = create_verify(id, account_space(ctx), name_str, content_str, durable_reservation);
         auto data = upload_metadata(ctx, name_str, content_str);
         data["id"] = id;
-        data["appProperties"] = nlohmann::json{{"lgoOp", op_nonce}};
-        blob_create_verify_t verify{
-            std::string{id}, space, name_sha, desc_sha, op_nonce, durable_reservation
-        };
+        data["appProperties"] = nlohmann::json{{"lgoOp", verify.op_nonce}};
         return { data.dump(), std::move(verify) };
     }
+
+    // JSON string literal. Base64URL content, the common case, needs no escaping.
+    auto append_json_string(std::string& out, const std::string& text) -> void
+    {
+        const bool plain = std::ranges::all_of(text, [](unsigned char c)
+            { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_'; });
+        if (plain) out.append(1, '"').append(text).append(1, '"');
+        else out += nlohmann::json(text).dump();
+    }
+}
+
+auto blob_create_part(const std::string& id, const std::string& name, const std::string& content,
+                      bool appdata, bool (*equivalent)(std::string_view, std::string_view))
+    -> std::shared_ptr<const google_batch_part_t>
+{
+    auto verify = create_verify(id, appdata ? "appDataFolder" : "drive", name, content, true);
+    // Same members in the same order as build_single_write_payload().
+    std::string body;
+    body.reserve(content.size() + name.size() * 2 + 192);
+    body.append("{\"appProperties\":{\"lgoOp\":\"").append(verify.op_nonce).append("\"},\"description\":");
+    append_json_string(body, content);
+    body.append(",\"id\":");
+    append_json_string(body, id);
+    body.append(",\"name\":");
+    append_json_string(body, name);
+    if (appdata) body.append(",\"parents\":[\"appDataFolder\"]");
+    body.append("}");
+    http_request_t request;
+    request.host_set(google_easy_t::default_api_host());
+    request.method_set("POST");
+    request.path_set("/drive/v3/files");
+    request.query_set("fields", "id");
+    request.header_set("Content-Type", "application/json; charset=UTF-8");
+    request.body_set(std::move(body));
+    return google_batch_t::part_make(std::move(request), std::move(verify), equivalent);
 }
 
 auto blob_upload(google_easy_t& easy, std::string name, std::string content) -> void

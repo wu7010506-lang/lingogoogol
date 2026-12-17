@@ -43,7 +43,80 @@ namespace
         return 0;
     }
 
+    // Prepared sections embed the boundary, so it is the same for every envelope.
+    constexpr std::string_view prepared_boundary{"+"};
+    std::atomic_uint64_t prepared_serial{std::uint64_t{1} << 32};
+
+    auto section_text(std::uint64_t id, const std::string& content) -> std::string
+    {
+        std::string text;
+        text.reserve(content.size() + 128);
+        text.append("--").append(prepared_boundary).append("\r\n")
+            .append("Content-Type: application/http\r\n")
+            .append("Content-Transfer-Encoding: binary\r\n")
+            .append("Content-ID: ").append(std::to_string(id)).append("\r\n\r\n")
+            .append(content).append("\r\n");
+        return text;
+    }
+
+    struct section_t
+    {
+        std::shared_ptr<const std::string> wire;
+        std::uint32_t crc{};
+        std::uint64_t size{};
+    };
+
     #ifdef LGO_HAVE_ZLIB
+    auto deflate_section(std::string_view text) -> section_t
+    {
+        // Content is Base64, where matching earlier text gains nothing: Huffman
+        // coding alone is smaller and four times faster than the default strategy.
+        struct deflater_t
+        {
+            z_stream stream{};
+            deflater_t()
+            {
+                if (deflateInit2(&stream,1,Z_DEFLATED,-15,8,Z_HUFFMAN_ONLY)!=Z_OK)
+                    throw std::runtime_error{"Cannot initialize batch gzip."};
+            }
+            ~deflater_t() { deflateEnd(&stream); }
+        };
+        thread_local deflater_t deflater;
+        auto& stream{deflater.stream};
+        if (text.size()>std::numeric_limits<uInt>::max()/2 || deflateReset(&stream)!=Z_OK)
+            throw std::runtime_error{"Cannot gzip batch section."};
+        std::string out(deflateBound(&stream,static_cast<uLong>(text.size()))+64,'\0');
+        stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(text.data()));
+        stream.avail_in = static_cast<uInt>(text.size());
+        stream.next_out = reinterpret_cast<Bytef*>(out.data());
+        stream.avail_out = static_cast<uInt>(out.size());
+        // A full flush ends on a byte boundary and drops all history, which makes
+        // the section independent of its neighbours.
+        if (deflate(&stream,Z_FULL_FLUSH)!=Z_OK || stream.avail_in || !stream.avail_out)
+            throw std::runtime_error{"Cannot gzip batch section."};
+        out.resize(out.size()-stream.avail_out);
+        out.shrink_to_fit();
+        return {std::make_shared<const std::string>(std::move(out)),
+                static_cast<std::uint32_t>(crc32_z(0,reinterpret_cast<const Bytef*>(text.data()),text.size())),
+                text.size()};
+    }
+
+    auto inflate_section(std::string_view wire, std::uint64_t size) -> std::string
+    {
+        std::string out(size,'\0');
+        z_stream stream{};
+        if (inflateInit2(&stream,-15)!=Z_OK) throw std::runtime_error{"Cannot read batch section."};
+        stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(wire.data()));
+        stream.avail_in = static_cast<uInt>(wire.size());
+        stream.next_out = reinterpret_cast<Bytef*>(out.data());
+        stream.avail_out = static_cast<uInt>(out.size());
+        const auto status = inflate(&stream,Z_SYNC_FLUSH);
+        const bool complete = (status==Z_OK || status==Z_BUF_ERROR) && !stream.avail_out;
+        inflateEnd(&stream);
+        if (!complete) throw std::runtime_error{"Cannot read batch section."};
+        return out;
+    }
+
     auto gzip_body(const std::string& body) -> std::string
     {
         // Batch bodies are bounded; do not silently truncate zlib's uInt input.
@@ -112,6 +185,7 @@ auto google_batch_t::clear() -> void
     m_direct = false;
     m_gzip = false;
     m_body.clear();
+    m_pieces.clear();
     m_failure.clear();
     m_batch_error_class = http_error_class_t::ok;
     m_batch_error_reason.clear();
@@ -180,11 +254,69 @@ auto google_batch_t::set_part_create_verify(std::uint64_t id, blob_create_verify
 
 auto google_batch_t::copy_part_from(const google_batch_t& source, std::uint64_t source_id) -> std::uint64_t
 {
-    const auto new_id = request_add();
     const auto& src = source.m_part.at(source_id);
+    // A prepared section already carries its Content-ID.
+    const auto new_id = src.m_prepared ? part_add(src.m_prepared) : request_add();
     auto& dst = m_part.at(new_id);
     dst = src;
     return new_id;
+}
+
+auto google_batch_part_t::body() const -> std::string
+{
+    #ifdef LGO_HAVE_ZLIB
+    if (deflated) return inflate_section(*wire, size).substr(body_begin, body_size);
+    #endif
+    return wire->substr(body_begin, body_size);
+}
+
+auto google_batch_part_t::request() const -> http_request_t
+{
+    auto result = head;
+    result.body_set(body());
+    return result;
+}
+
+auto google_batch_t::part_make(http_request_t request, std::optional<blob_create_verify_t> verify,
+                               decltype(google_batch_part_t::equivalent) equivalent)
+    -> std::shared_ptr<const google_batch_part_t>
+{
+    auto part = std::make_shared<google_batch_part_t>();
+    part->id = prepared_serial.fetch_add(1, std::memory_order_relaxed);
+    const auto verb = request.method_get();
+    part->units = (verb == "POST" || verb == "PATCH" || verb == "DELETE") ? 50 : 5;
+    part->verify = std::move(verify);
+    part->equivalent = equivalent;
+    auto text = section_text(part->id, request.to_str());
+    part->body_size = request.body_get().size();
+    part->body_begin = text.size() - 2 - part->body_size;
+    request.body_set({});
+    part->head = std::move(request);
+    #ifdef LGO_HAVE_ZLIB
+    if (batch_gzip.load())
+    {
+        auto section = deflate_section(text);
+        part->wire = std::move(section.wire);
+        part->crc = section.crc;
+        part->size = section.size;
+        part->deflated = true;
+        return part;
+    }
+    #endif
+    part->size = text.size();
+    part->wire = std::make_shared<const std::string>(std::move(text));
+    return part;
+}
+
+auto google_batch_t::part_add(std::shared_ptr<const google_batch_part_t> part) -> std::uint64_t
+{
+    const auto id = part->id;
+    auto& target = m_part[id];
+    target = part_t{};
+    target.m_request = part->head;
+    target.m_create_verify = part->verify;
+    target.m_prepared = std::move(part);
+    return id;
 }
 
 auto google_batch_t::response_allow_missing(std::uint64_t id) -> void
@@ -235,13 +367,29 @@ auto google_batch_t::method_post() -> void
 
     m_direct = false;
     m_gzip = batch_gzip.load() && m_host==default_api_host() && m_path=="/batch/drive/v3";
-    body_generate();
-    header_set("Content-Type", "multipart/mixed; boundary=" + m_boundary);
+    if (std::ranges::any_of(m_part, [](const auto& entry) { return entry.second.m_prepared != nullptr; }))
+        m_boundary = prepared_boundary;
     m_header.erase("Content-Encoding");
     m_header.erase("Content-Length");
+    body_generate();
+    header_set("Content-Type", "multipart/mixed; boundary=" + m_boundary);
 
-    curl_easy_t::method_post(body_payload());
+    if (m_pieces.empty()) curl_easy_t::method_post(body_payload());
+    else curl_easy_t::method_post(std::move(m_pieces));
     return;
+}
+
+auto google_batch_t::body_refresh() -> void
+{
+    m_header.erase("Content-Encoding");
+    body_generate();
+    // The method remains POST. Replacing just the pending body preserves the
+    // authentication retry budget; method_post() would start a new request.
+    if (m_pieces.empty()) m_read->assign(body_payload());
+    else m_read->assign(std::move(m_pieces));
+    if (m_interface)
+        api_curl(curl_easy_setopt(m_interface, CURLOPT_POSTFIELDSIZE_LARGE,
+            static_cast<curl_off_t>(m_read->size())));
 }
 
 auto google_batch_t::method_single() -> void
@@ -257,8 +405,8 @@ auto google_batch_t::method_single() -> void
     }
     else
     {
-        configure_direct_request(part.m_request);
-        const auto& v = part.m_request.method_get();
+        configure_direct_request(part.m_prepared ? part.m_prepared->request() : part.m_request);
+        const auto v = part.m_request.method_get();
         m_last_attempt_units = (v == "POST" || v == "PATCH" || v == "DELETE") ? 50ULL : 5ULL;
     }
 }
@@ -347,14 +495,7 @@ auto google_batch_t::evaluate_replay_journal() -> bool
             method_single();
             auth_retries_set(saved);
         }
-        else
-        {
-            body_generate();
-            m_read->m_payload = body_payload();
-            if (m_interface)
-                api_curl(curl_easy_setopt(m_interface, CURLOPT_POSTFIELDSIZE_LARGE,
-                    static_cast<curl_off_t>(m_read->m_payload.size())));
-        }
+        else body_refresh();
     }
     return false;
 }
@@ -518,7 +659,9 @@ auto google_batch_t::parse() -> void
             // Verification GET response (precheck_get or conflict_get).
             if (code >= 200 && code < 300)
             {
-                if (verify_created_blob_response(body, verify))
+                if (verify_created_blob_response(body, verify) ||
+                    (part.m_prepared && part.m_prepared->equivalent &&
+                     part.m_prepared->equivalent(body, part.m_prepared->body())))
                 {
                     part.m_valid = true;
                     part.m_verify_phase = create_verify_phase_t::none;
@@ -881,13 +1024,7 @@ auto google_batch_t::resume() -> void
         auth_retries_set(saved);
         return;
     }
-    body_generate();
-    // The method remains POST. Replacing just the pending body preserves the
-    // authentication retry budget; method_post() would start a new request.
-    m_read->m_payload = body_payload();
-    if (m_interface)
-        api_curl(curl_easy_setopt(m_interface, CURLOPT_POSTFIELDSIZE_LARGE,
-            static_cast<curl_off_t>(m_read->m_payload.size())));
+    body_refresh();
     return;
 }
 
@@ -913,11 +1050,7 @@ auto google_batch_t::suspend_sync_pending() -> void
         auth_retries_set(saved);
         return;
     }
-    body_generate();
-    m_read->m_payload = body_payload();
-    if (m_interface)
-        api_curl(curl_easy_setopt(m_interface, CURLOPT_POSTFIELDSIZE_LARGE,
-            static_cast<curl_off_t>(m_read->m_payload.size())));
+    body_refresh();
 }
 
 auto google_batch_t::request_body() const -> const std::string&
@@ -945,11 +1078,73 @@ auto google_batch_t::authorization_rejected() const -> bool
     return google_easy_t::authorization_rejected() || m_auth_rejected;
 }
 
+auto google_batch_t::body_generate_prepared() -> bool
+{
+    std::vector<std::shared_ptr<const google_batch_part_t>> sections;
+    bool prepared{}, deflated{};
+    for (const auto& [id, part] : m_part)
+    {
+        if (part.m_valid || part.m_verify_permanent_fail) continue;
+        // Verification reads are small and go out first, in an ordinary body.
+        if (part.m_verify_phase != create_verify_phase_t::none) return false;
+        prepared = prepared || part.m_prepared;
+        deflated = deflated || (part.m_prepared && part.m_prepared->deflated);
+        sections.push_back(part.m_prepared);
+    }
+    if (!prepared) return false;
+    if (std::ranges::find(sections, nullptr) != sections.end())
+        throw std::logic_error{"A batch cannot mix prepared and ordinary requests."};
+    m_pieces.reserve(sections.size() + 3);
+    const auto closing = "--" + std::string{prepared_boundary} + "--\r\n";
+    for (const auto& section : sections) m_last_attempt_units += section->units;
+    m_count = sections.size();
+    #ifdef LGO_HAVE_ZLIB
+    if (deflated)
+    {
+        static const auto head = std::make_shared<const std::string>("\x1f\x8b\x08\0\0\0\0\0\0\xff", 10);
+        static const auto tail = deflate_section(closing);
+        m_pieces.push_back(head);
+        uLong crc{};
+        std::uint64_t total{};
+        auto append = [&](const std::shared_ptr<const std::string>& wire, std::uint32_t part_crc, std::uint64_t size)
+        {
+            m_pieces.push_back(wire);
+            crc = crc32_combine(crc, part_crc, static_cast<z_off_t>(size));
+            total += size;
+        };
+        for (const auto& section : sections)
+        {
+            if (section->deflated) append(section->wire, section->crc, section->size);
+            else
+            {
+                // The gzip setting changed after this section was encoded.
+                const auto late = deflate_section(*section->wire);
+                append(late.wire, late.crc, late.size);
+            }
+        }
+        append(tail.wire, tail.crc, tail.size);
+        std::string end("\x03\0", 2); // final empty block
+        for (const auto value : {static_cast<std::uint32_t>(crc), static_cast<std::uint32_t>(total)})
+            for (unsigned shift{}; shift < 32; shift += 8)
+                end.push_back(static_cast<char>(value >> shift & 0xff));
+        m_pieces.push_back(std::make_shared<const std::string>(std::move(end)));
+        header_set("Content-Encoding", "gzip");
+        return true;
+    }
+    #endif
+    for (const auto& section : sections) m_pieces.push_back(section->wire);
+    m_pieces.push_back(std::make_shared<const std::string>(closing));
+    return true;
+}
+
 auto google_batch_t::body_generate() -> void
 {
-    m_body = "--" + m_boundary + "\r\n";
+    m_body.clear();
+    m_pieces.clear();
     m_count = 0;
     m_last_attempt_units = 0;
+    if (body_generate_prepared()) return;
+    m_body = "--" + m_boundary + "\r\n";
     bool has_verify_parts{};
     for (const auto& [unused, part] : m_part)
     {

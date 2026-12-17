@@ -64,7 +64,7 @@ auto http_request_t::body_get() const -> std::string
 
 auto http_request_t::body_set(std::string body) -> void
 {
-    m_body = body;
+    m_body = std::move(body);
     return;
 }
 

@@ -64,6 +64,12 @@ export
 	auto blob_create_prepare(google_batch_t& batch, blob_opt_t blob, bool durable_reservation = true) -> void;
 	auto blob_create_prepare(google_batch_t& batch, blob_str_opt_t blob, bool durable_reservation = true) -> void;
 
+	// Encode a create request once, off the GUI and network threads, for any batch
+	// sent by an account that uses the given space.
+	auto blob_create_part(const std::string& id, const std::string& name, const std::string& content,
+		bool appdata, bool (*equivalent)(std::string_view response, std::string_view request) = nullptr)
+		-> std::shared_ptr<const google_batch_part_t>;
+
 	auto blob_update(google_easy_t& easy, blob_opt_t blob) -> void;
 	auto blob_update(google_easy_t& easy, blob_str_opt_t blob) -> void;
 	auto blob_update(google_batch_t& batch, std::string id, std::string payload) -> void;
