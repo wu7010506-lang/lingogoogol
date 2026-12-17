@@ -63,6 +63,8 @@ export {
         bool batch_request{true};
         bool batch_gzip{};
         bool content_zstd{};
+        // Use the hotspot of a phone only when no other network reaches Google.
+        bool avoid_phone_network{true};
         std::size_t worker_count{64};
         static auto parse_worker_count(std::string_view text) -> std::size_t;
         std::size_t batch_size{100};

@@ -616,6 +616,10 @@ auto message_loop(lgo::engine_t* engine, GUI_persistent_t* persistent, curl_mult
             if (!status_msg.empty())
                 strip = "[狀態] " + status_msg + "  |  " + strip;
         }
+        if (const auto network = network_state(); network.phone)
+            strip += "  |  網路: 手機熱點（" + network.name + "）";
+        else if (!network.avoided.empty())
+            strip += "  |  網路: " + network.name + "（不走手機熱點）";
         if (persistent->m_telemetry_text && strip != persistent->m_last_telemetry_text)
         {
             persistent->m_last_telemetry_text = strip;
@@ -2002,14 +2006,15 @@ auto home(lgo::engine_t* engine, lgo::state_t* state, GUI_persistent_t* persiste
                         {"網路失敗重試次數（整數或無限）",
                          settings.network_retries < 0 ? "無限" : std::to_string(settings.network_retries)},
                         {"記錄 HTTP 狀態碼（如 0,200,403；留空停用）", settings.http_log_codes},
-                        {"worker 數量（正整數）", std::to_string(settings.worker_count)},
-                        {"batch_size（1–100）", std::to_string(settings.batch_size)}},
+                        {"worker 數量下限（傳輸時依帳戶數自動提高）", std::to_string(settings.worker_count)},
+                        {"batch_size（1–100；傳輸時最多用 10）", std::to_string(settings.batch_size)}},
                     "確定", std::vector<std::pair<std::string,bool>>{
                         {"batch_request",settings.batch_request},
                         {google_batch_t::gzip_available() ? "batch_gzip" : "batch_gzip（此建置無 ZLIB）",
                          settings.batch_gzip && google_batch_t::gzip_available()},
                         {content_zstd_available() ? "content_zstd" : "content_zstd（此建置無 zstd）",
-                         settings.content_zstd && content_zstd_available()}});
+                         settings.content_zstd && content_zstd_available()},
+                        {"有其他網路時不走手機熱點", settings.avoid_phone_network}});
                 persistent->m_dialog->set_checkbox_enabled(1,google_batch_t::gzip_available());
                 persistent->m_dialog->set_checkbox_enabled(2,content_zstd_available());
                 persistent->m_dialog_done = [=](bool accepted, const std::vector<std::string>& values)
@@ -2043,6 +2048,7 @@ auto home(lgo::engine_t* engine, lgo::state_t* state, GUI_persistent_t* persiste
                         settings.batch_request = values[8]=="true";
                         settings.batch_gzip = google_batch_t::gzip_available() && values[9]=="true";
                         settings.content_zstd = content_zstd_available() && values[10]=="true";
+                        settings.avoid_phone_network = values[11]=="true";
                         settings.http_log_codes = values[5];
                         storage_settings_t::parse_http_log_codes(settings.http_log_codes);
                         if (persistent->m_apply_settings)

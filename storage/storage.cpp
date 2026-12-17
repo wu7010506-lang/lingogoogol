@@ -104,6 +104,7 @@ auto app() -> void
     if (settings.content_zstd && !content_zstd_available())
         lgo::log_file("content_zstd ignored: this build has no zstd.\n");
     google_account_t::token_retry_limit_set(settings.network_retries);
+    network_avoid_phone_set(settings.avoid_phone_network);
     lgo::log_file("CWD: " + std::filesystem::current_path().string() + "\n");
     lgo::FreeType_t freetype;
     lgo::font_face_t::freetype_set(&freetype);
@@ -1273,6 +1274,7 @@ auto app() -> void
                 if (result.settings.content_zstd && !content_zstd_available())
                     lgo::log_file("content_zstd ignored: this build has no zstd.\n");
                 google_account_t::token_retry_limit_set(result.settings.network_retries);
+                network_avoid_phone_set(result.settings.avoid_phone_network);
                 const bool changed_location{!result.session || !load_state.m_session ||
                     result.session->storage_id != load_state.m_session->storage_id ||
                     result.settings.root_path != settings.root_path ||

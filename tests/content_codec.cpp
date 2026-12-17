@@ -64,11 +64,12 @@ namespace
         } cleanup{previous,scratch};
         std::filesystem::current_path(scratch);
         auto settings = storage_settings_t::load();
-        check(!settings.content_zstd, "Wrong settings defaults");
+        check(!settings.content_zstd && settings.avoid_phone_network, "Wrong settings defaults");
         settings.content_zstd = true;
+        settings.avoid_phone_network = false;
         settings.save();
         settings = storage_settings_t::load();
-        check(settings.content_zstd, "Settings did not persist");
+        check(settings.content_zstd && !settings.avoid_phone_network, "Settings did not persist");
         auto journal = task_journal_t::create({{"kind","upload-file"},
             {"content_zstd",settings.content_zstd}});
         const auto id = journal->path();
@@ -85,7 +86,7 @@ namespace
         reject([] { storage_settings_t::load(); });
         storage_atomic_write("settings.json","{}");
         settings = storage_settings_t::load();
-        check(!settings.content_zstd, "Legacy settings defaults changed");
+        check(!settings.content_zstd && settings.avoid_phone_network, "Legacy settings defaults changed");
     }
 }
 

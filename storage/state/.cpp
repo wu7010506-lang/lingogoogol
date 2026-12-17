@@ -329,6 +329,7 @@ auto storage_settings_t::load() -> storage_settings_t
     result.batch_request = data.value("batch_request", true);
     result.batch_gzip = data.value("batch_gzip", false);
     result.content_zstd = data.value("content_zstd", false);
+    result.avoid_phone_network = data.value("avoid_phone_network", true);
     // Parse the JSON representation as an integer too: typed JSON conversion
     // to size_t would silently wrap negative values and truncate decimals.
     result.worker_count = parse_worker_count(data.value("worker_count",nlohmann::json(64)).dump());
@@ -352,6 +353,7 @@ auto storage_settings_t::save() const -> void
                                                          {"batch_request", batch_request},
                                                          {"batch_gzip", batch_gzip},
                                                          {"content_zstd", content_zstd},
+                                                         {"avoid_phone_network", avoid_phone_network},
                                                          {"batch_size", batch_size},
                                                          {"worker_count", worker_count}};
     data["spaces"] = nlohmann::json::array();
