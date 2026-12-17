@@ -53,6 +53,7 @@ namespace lgo {
         try
         {
             // Win32's modal move/size loop blocks glfwPollEvents(); repaint before it returns.
+            engine->redraw();
             engine->render_frame();
         }
         catch (...)
@@ -66,6 +67,7 @@ namespace lgo {
     {
         auto ptr{ reinterpret_cast<engine_t*>(glfwGetWindowUserPointer(window)) };
         if (ptr->m_recovering || ptr->m_refresh_error) return;
+        ptr->redraw();
         try
         {
             call_callback(ptr->m_callback_mouse_enter, entered);
@@ -78,6 +80,7 @@ namespace lgo {
     {
         auto ptr{ reinterpret_cast<engine_t*>(glfwGetWindowUserPointer(window)) };
         if (ptr->m_recovering || ptr->m_refresh_error) return;
+        if (ptr->m_cursor_highlight) ptr->redraw();
         try
         {
             call_callback
@@ -94,6 +97,7 @@ namespace lgo {
     {
         auto ptr{ reinterpret_cast<engine_t*>(glfwGetWindowUserPointer(window)) };
         if (ptr->m_recovering || ptr->m_refresh_error) return;
+        ptr->redraw();
         try
         {
             call_callback
@@ -112,6 +116,7 @@ namespace lgo {
     {
         auto ptr{ reinterpret_cast<engine_t*>(glfwGetWindowUserPointer(window)) };
         if (ptr->m_recovering || ptr->m_refresh_error) return;
+        ptr->redraw();
         if (x == 0 && y != 0 && (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
                                 glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS))
         {
@@ -134,6 +139,7 @@ namespace lgo {
     {
         auto ptr{ reinterpret_cast<engine_t*>(glfwGetWindowUserPointer(window)) };
         if (ptr->m_recovering || ptr->m_refresh_error) return;
+        ptr->redraw();
         try
         {
             call_callback(ptr->m_callback_key, key, action, mod);
@@ -146,6 +152,7 @@ namespace lgo {
     {
         auto ptr{ reinterpret_cast<engine_t*>(glfwGetWindowUserPointer(window)) };
         if (ptr->m_recovering || ptr->m_refresh_error) return;
+        ptr->redraw();
         try
         {
             call_callback(ptr->m_callback_cha, static_cast<char32_t>(codepoint));
@@ -912,6 +919,7 @@ namespace lgo {
         {
             m_callback_window_resize(m_window_size);
         }
+        redraw();
         // Even unchanged rectangles need new normalized coordinates; keep text in logical pixels.
         for (auto* rect : m_rect_primitive)
         {
@@ -968,7 +976,15 @@ namespace lgo {
 
     auto engine_t::message_loop() -> bool
     {
-        glfwPollEvents();
+        using namespace std::chrono_literals;
+        if (m_redraw && !m_hidden && !m_device_lost) glfwPollEvents();
+        else
+        {
+            // Sleep until there is input. Right after a change, animations may still run.
+            const bool moving{ std::chrono::steady_clock::now() - m_drawn < 250ms };
+            const auto wait{ moving ? std::min<std::chrono::milliseconds>(m_idle_wait, 10ms) : m_idle_wait };
+            glfwWaitEventsTimeout(std::chrono::duration<double>(wait).count());
+        }
         if (m_refresh_error)
         {
             std::rethrow_exception(std::exchange(m_refresh_error, {}));
@@ -995,13 +1011,9 @@ namespace lgo {
         }
         int width{}, height{};
         glfwGetFramebufferSize(m_window, &width, &height);
-        if (glfwGetWindowAttrib(m_window, GLFW_ICONIFIED) || width <= 0 || height <= 0)
-        {
-            // Minimized surfaces cannot acquire drawable images. Keep pumping close/restore events.
-            glfwWaitEventsTimeout(0.05);
-            return glfwWindowShouldClose(m_window);
-        }
-        render_frame();
+        // Minimized surfaces cannot acquire drawable images. Keep pumping close/restore events.
+        m_hidden = glfwGetWindowAttrib(m_window, GLFW_ICONIFIED) || width <= 0 || height <= 0;
+        if (!m_hidden) render_frame();
         return glfwWindowShouldClose(m_window);
     }
 
@@ -1015,17 +1027,26 @@ namespace lgo {
         m_rendering = true;
         try
         {
+            using namespace std::chrono_literals;
             update_window_size();
-            // Refresh the displayed rate on both regular frames and Win32 modal-loop repaints.
-            if (m_callback_frame_rate)
+            const auto now{std::chrono::steady_clock::now()};
+            // Showing another rate needs a frame itself, so it must not happen in each of them.
+            if (m_callback_frame_rate && now - m_rate_reported >= 1s)
             {
+                m_rate_reported = now;
                 m_callback_frame_rate(frame_rate());
             }
-            const auto now{std::chrono::steady_clock::now()};
             const auto elapsed{std::chrono::duration<double>(now - m_animation_time).count()};
             m_animation_time = now;
             call_callback(m_callback_frame, elapsed);
-            draw();
+            // Once per second even without a known change, in case one has been missed.
+            if (m_redraw.exchange(false) || now - m_drawn >= 1s)
+            {
+                const auto frame{m_frame_number};
+                draw();
+                if (m_frame_number == frame) redraw();  // not presented, so try again
+                else m_drawn = now;
+            }
         }
         catch (...)
         {
@@ -1385,6 +1406,7 @@ namespace lgo {
         auto gpu_guard{ gpu_lock() };
         auto out{ std::make_unique<rect_primitive_t>(rect) };
         m_rect_primitive.emplace(out.get());
+        redraw();
         return out.release();
     }
 
@@ -1394,6 +1416,7 @@ namespace lgo {
         if (!in) return;
         if (m_rect_primitive.erase(in))
             m_retired_rects.push_back(in);
+        redraw();
         return;
     }
     

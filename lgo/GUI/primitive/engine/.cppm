@@ -32,6 +32,12 @@ export namespace lgo
         std::function<void(std::vector<std::string>)> m_callback_drop{};
         std::vector<std::vector<std::string>> m_pending_drops{};
         std::chrono::steady_clock::time_point m_animation_time{std::chrono::steady_clock::now()};
+        // The picture is only drawn again after it has changed.
+        std::atomic_bool m_redraw{ true };
+        bool m_hidden{};
+        std::chrono::milliseconds m_idle_wait{ 50 };
+        std::chrono::steady_clock::time_point m_drawn{};
+        std::chrono::steady_clock::time_point m_rate_reported{};
 
         vk::raii::Context m_context{};
         vk::raii::Instance m_instance{ nullptr };
@@ -147,6 +153,10 @@ export namespace lgo
 
         auto message_loop() -> bool;
         auto draw() -> void;
+        // Something on the screen has changed. Can be called by any thread.
+        auto redraw() noexcept -> void { m_redraw = true; }
+        // How long message_loop() may sleep while the picture stays the same.
+        auto idle_wait_set(std::chrono::milliseconds wait) noexcept -> void { m_idle_wait = wait; }
         auto flush() -> void;
         // Raw device/queue/command-pool operations must retain this guard until
         // their command buffers are freed. Recursive for nested primitive updates.

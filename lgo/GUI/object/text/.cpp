@@ -175,7 +175,9 @@ namespace lgo
     auto text_line_t::set_text(std::string text, bool load_now) -> void
     {
         std::unique_lock lock{ m_mutex };
-        m_text = text;
+        // Most callers set their text in every frame. Loading it again would rebuild all glyphs.
+        if (m_text == text && !(load_now && m_load_pending)) return;
+        m_text = std::move(text);
         load_try(load_now);
         return;
     }

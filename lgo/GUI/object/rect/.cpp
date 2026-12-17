@@ -169,17 +169,14 @@ namespace lgo
         m_clip_pos = pos;
         m_clip_size = size;
         m_clip_enabled = true;
-        if (m_primitive)
-        {
-            m_primitive->set_clip(&m_clip_pos, &m_clip_size);
-            update_hit_area();
-        }
+        if (m_primitive) update_hit_area();
     }
 
     auto rect_t::clip_changed() -> void
     {
         auto bounds{clip_bounds({m_pos, m_size})};
         if (m_clip_enabled) bounds = bounds.intersect({m_clip_pos, m_clip_size});
+        if (m_primitive && (m_render_clip_pos != bounds.pos || m_render_clip_size != bounds.size)) m_engine->redraw();
         m_render_clip_pos = bounds.pos;
         m_render_clip_size = bounds.size;
         if (m_primitive)

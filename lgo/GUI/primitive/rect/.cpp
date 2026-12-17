@@ -603,13 +603,19 @@ namespace lgo
         upload_vertex_data();
     }
 
+    auto rect_primitive_t::vertex_changed() -> void
+    {
+        m_vertex_dirty = true;
+        if (m_engine) m_engine->redraw();
+    }
+
     auto rect_primitive_t::set_pos(pos_2D pos) -> void
     {
         std::unique_lock lock{ m_mutex };
         if (m_pos == pos) return;
         m_texture_pos = m_texture_pos + (pos - m_pos);
         m_pos = pos;
-        m_vertex_dirty = true;
+        vertex_changed();
         return;
     }
 
@@ -618,7 +624,7 @@ namespace lgo
         std::unique_lock lock{ m_mutex };
         if (m_size == size) return;
         m_size = size;
-        m_vertex_dirty = true;
+        vertex_changed();
         return;
     }
 
@@ -627,7 +633,7 @@ namespace lgo
         std::unique_lock lock{ m_mutex };
         if (m_color == color) return;
         m_color = color;
-        m_vertex_dirty = true;
+        vertex_changed();
         return;
     }
 
@@ -640,6 +646,7 @@ namespace lgo
         // Descriptor sets still reference the previous view until rebuilt.
         release_gpu();
         create_gpu();
+        m_engine->redraw();
         return;
     }
 
@@ -653,6 +660,7 @@ namespace lgo
         // Solid and textured vertices have different layouts and buffer sizes.
         release_gpu();
         create_gpu();
+        m_engine->redraw();
         return;
     }
 
@@ -665,6 +673,7 @@ namespace lgo
         m_texture_enable = true;
         release_gpu();
         create_gpu();
+        m_engine->redraw();
         return;
     }
 

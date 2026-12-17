@@ -672,6 +672,11 @@ auto message_loop(lgo::engine_t* engine, GUI_persistent_t* persistent, curl_mult
         }
         else break;
     }
+    // This loop hands over all transfers, so it must not sleep long while there are any.
+    const bool busy{load_easy_status_map.size() > easy_idle_arr.size() ||
+        std::ranges::any_of(load_state->m_task_list, [](const auto& task)
+            { return !task->m_control->paused && !task->m_control->user_paused; })};
+    engine->idle_wait_set(!busy ? 50ms : multi->ready_nonempty() ? 0ms : 5ms);
     return engine->message_loop();
 }
 

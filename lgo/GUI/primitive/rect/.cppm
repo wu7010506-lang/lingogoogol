@@ -88,6 +88,8 @@ export namespace lgo
         auto create_vertex_buffer() -> void;
         auto upload_vertex_data() -> void;
         auto flush_vertex_if_dirty() -> void;
+        // The vertices are uploaded by the next frame.
+        auto vertex_changed() -> void;
         template<typename t_type>
         auto upload_vertex_data(const t_type& vertex_data) -> void;
     public:
@@ -123,6 +125,7 @@ export namespace lgo
         
         auto set_pos(pos_2D pos) -> void;
         auto set_size(size_2D size) -> void;
+        // Reads both while drawing. After changing their values, call engine_t::redraw().
         auto set_clip(const pos_2D* pos, const size_2D* size) -> void
         {
             std::unique_lock lock{m_mutex};
