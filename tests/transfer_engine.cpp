@@ -62,6 +62,7 @@ namespace
         std::atomic_int delay_ms{};              // of every request
         std::atomic_int stuck{}, stuck_later{};  // so many get no answer, before or after they take effect
         std::atomic_int stuck_total{};
+        std::atomic_bool reserve{};              // a blob that does not exist yet can be changed, as if it were a reserved one
         std::atomic_bool closing{};
         std::atomic_uint64_t next_id{1};
 
@@ -231,6 +232,7 @@ namespace
                 return {200, json{{"id", id}}.dump()};
             }
             const auto id = path.substr(path.rfind('/') + 1);
+            if (reserve && method == "PATCH" && !blobs.contains(id)) blobs[id] = {account, "{}", "", json::object()};
             const auto found = blobs.find(id);
             if (method == "GET")
             {
@@ -240,6 +242,11 @@ namespace
             if (found == blobs.end() || missing.contains(id) || found->second.owner != account)
                 return failure(404, "notFound");
             auto& blob = found->second;
+            if (method == "DELETE")
+            {
+                blobs.erase(found);
+                return {204, ""};
+            }
             if (method == "PATCH")
             {
                 const auto change = json::parse(body);
@@ -647,6 +654,63 @@ namespace
         std::println("PASS: a full disk is noticed before the download");
     }
 
+    // Folders are copied, moved and deleted, with files whose contents belong to several accounts.
+    auto test_directory() -> void
+    {
+        directory_t directory{"directory"};
+        drive_t drive;
+        drive.reserve = true;
+        client_t client{drive};
+        const std::map<std::string, std::string> files{
+            {"large.bin", bytes(2'500'000, 41)}, {"sub/medium.bin", bytes(120'000, 42)}, {"sub/small.txt", "small"}};
+        for (const auto& [name, data] : files) write(directory.path / "source" / name, data);
+        const auto upload = client.upload(directory.path / "source");
+        client.finish(*upload);
+        const auto entry = [&](const std::string& folder, std::string_view name)
+        {
+            std::lock_guard lock{drive.mutex};
+            for (const auto& child : json::parse(drive.blobs.at(folder).description))
+                if (child.at("name") == name) return child;
+            return json{};
+        };
+        const auto operate = [&](std::string kind, const std::string& from, const json& what, const std::string& to, std::string name)
+        {
+            begin_directory_task(client.state.get(), client.session, kind, from, what, to, name);
+            const auto task = client.state->m_task_list.back();
+            client.until([&] { return task->m_result != task_result_t::active; }, kind);
+            check(task->m_result == task_result_t::completed, kind + " failed.");
+        };
+        const auto compare = [&](const json& what, const std::string& target)
+        {
+            const auto download = client.download(what, directory.path / target);
+            client.finish(*download);
+            for (const auto& [name, data] : files)
+                check(read(directory.path / target / name) == data, std::format("Different content: {}/{}", target, name));
+        };
+        {
+            const auto large = entry(entry("root", "source").at("id"), "large.bin");
+            std::lock_guard lock{drive.mutex};
+            std::set<std::string> owners;
+            for (const auto& id : drive.contents_of(large)) owners.insert(drive.blobs.at(id).owner);
+            check(owners.size() > 1, "The contents of a large file belong to one account.");
+        }
+        const auto blobs = [&] { std::lock_guard lock{drive.mutex}; return drive.blobs.size(); };
+        const auto tree = blobs() - 1;
+        operate("directory-create", "root", {}, {}, "copies");
+        const auto copies = entry("root", "copies").at("id").get<std::string>();
+        operate("directory-copy", "root", entry("root", "source"), copies, "source");
+        check(blobs() == 2 * tree + 2, "The copy is incomplete.");
+        operate("directory-delete", "root", entry("root", "source"), {}, "source");
+        check(blobs() == tree + 2 && entry("root", "source").is_null(), "The original was not deleted completely.");
+        compare(entry(copies, "source"), "copy");
+        operate("directory-move", copies, entry(copies, "source"), "root", "source");
+        compare(entry("root", "source"), "moved");
+        operate("directory-delete", "root", entry("root", "source"), {}, "source");
+        operate("directory-delete", "root", entry("root", "copies"), {}, "copies");
+        check(blobs() == 1, std::format("{} blobs are left.", blobs() - 1));
+        std::println("PASS: folders with divided files are copied, moved and deleted completely");
+    }
+
     // Google does not answer some requests. The task must not wait for them.
     auto test_stuck() -> void
     {
@@ -960,7 +1024,7 @@ int main(int argc, char** argv)
         curl_global_init(CURL_GLOBAL_DEFAULT);
         const std::map<std::string, void (*)()> tests{
             {"names", test_names}, {"missing", test_missing}, {"refused", test_refused}, {"space", test_space},
-            {"stuck", test_stuck}, {"pause", test_pause_cancel}, {"restart", test_restart}, {"problems", test_upload_problems},
+            {"directory", test_directory}, {"stuck", test_stuck}, {"pause", test_pause_cancel}, {"restart", test_restart}, {"problems", test_upload_problems},
             {"changed", [] { test_upload_changed(false); }}, {"older", [] { test_upload_changed(true); }},
             {"foreign", test_foreign}};
         for (const auto& [name, run] : tests)

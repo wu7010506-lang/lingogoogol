@@ -351,7 +351,8 @@ auto curl_multi_t::run(const std::atomic_bool* cancelled) -> std::uint64_t
                         const auto reason = successful ? easy_ptr->failure_reason() :
                             std::format("Network connection failed (curl {}: {}).",
                                 static_cast<int>(curl_result), curl_easy_strerror(curl_result));
-                        lgo::log_file
+                        // Reading a blob that exists already is a step of creating it.
+                        if (!easy_ptr->pending_verification()) lgo::log_file
                         (
                             "A transfer failed in curl_multi_t::run:\n"
                             "  current_time:" + std::format("{:%T}", std::chrono::system_clock::now()) +
