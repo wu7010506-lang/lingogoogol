@@ -45,40 +45,6 @@ namespace
     auto page_count(std::uint64_t chunks) -> std::uint64_t
     { return std::max<std::uint64_t>(1, divide_up(chunks, page_chunks)); }
 
-    auto range_contains(const upload_ranges_t& ranges, std::uint64_t value) -> bool
-    {
-        const auto next = std::ranges::upper_bound(ranges, value, {}, &upload_ranges_t::value_type::first);
-        return next != ranges.begin() && value < std::prev(next)->second;
-    }
-    auto range_count(const upload_ranges_t& ranges) -> std::uint64_t
-    {
-        std::uint64_t result{};
-        for (const auto& [first, last] : ranges) result += last - first;
-        return result;
-    }
-    auto range_add(upload_ranges_t& ranges, std::uint64_t value) -> void
-    {
-        const auto next = std::ranges::upper_bound(ranges, value, {}, &upload_ranges_t::value_type::first);
-        const bool has_left = next != ranges.begin();
-        if (has_left && value < std::prev(next)->second) return;
-        const bool joins_left = has_left && std::prev(next)->second == value;
-        const bool joins_right = next != ranges.end() && next->first == value + 1;
-        if (joins_left && joins_right)
-        {
-            std::prev(next)->second = next->second;
-            ranges.erase(next);
-        }
-        else if (joins_left) std::prev(next)->second = value + 1;
-        else if (joins_right) next->first = value;
-        else ranges.insert(next, {value, value + 1});
-    }
-
-    auto account_project(const std::string& address) -> std::string
-    {
-        const auto at = address.find('@');
-        return at == std::string::npos ? address : address.substr(at + 1);
-    }
-
     auto append(std::vector<std::string>& to, std::vector<std::string>& from) -> void
     {
         std::ranges::move(from, std::back_inserter(to));
@@ -122,7 +88,7 @@ namespace
         upload_entity_t* entity{};
         std::string id;                 // main blob
         std::uint64_t left{};           // chunks and pages that are not finished
-        upload_ranges_t chunks, pages;  // finished ones
+        index_ranges_t chunks, pages;   // finished ones
         bool dirty{};
         journal_retire_t retire;        // obsolete once the whole entity is finished
     };
@@ -139,12 +105,12 @@ namespace
     // One blob that has to be created.
     struct object_t
     {
-        std::shared_ptr<chunk_work_t> chunk;    // content blob or chunk blob ...
-        std::shared_ptr<entity_work_t> entity;  // ... or page blob
-        std::uint64_t index{};                  // content or page
-        std::uint32_t raw{};                    // file bytes inside
+        std::shared_ptr<chunk_work_t> chunk{};    // content blob or chunk blob ...
+        std::shared_ptr<entity_work_t> entity{};  // ... or page blob
+        std::uint64_t index{};                    // content or page
+        std::uint32_t raw{};                      // file bytes inside
         std::size_t cost{};
-        std::shared_ptr<const google_batch_part_t> part;
+        std::shared_ptr<const google_batch_part_t> part{};
     };
     struct build_t
     {
@@ -173,14 +139,13 @@ struct upload_engine_state_t
     std::vector<std::shared_ptr<upload_run_t>> runs;
     std::size_t next_run{};
     std::size_t bytes{}, objects{};  // planned but not created yet, without suspended runs
-    std::size_t slots{transfer_slot_count};
-    std::map<std::string, std::size_t> outstanding;           // the same objects by account
-    std::map<std::string, std::size_t> lanes, project_lanes;  // requests in flight
-    std::size_t lanes_used{};
+    std::map<std::string, std::size_t> outstanding;  // the same objects by account
+    std::shared_ptr<request_lanes_t> lanes;
     std::vector<std::jthread> builders;
 
+    explicit upload_engine_state_t(std::shared_ptr<request_lanes_t> pool) : lanes{std::move(pool)} {}
     auto window() const -> std::size_t
-    { return std::clamp<std::size_t>(slots * batch_parts * 3 / 2, 1500, window_objects); }
+    { return std::clamp<std::size_t>(lanes->slots() * batch_parts * 3 / 2, 1500, window_objects); }
     auto build_loop(std::stop_token stop) -> void;
     auto start_locked() -> void
     {
@@ -223,7 +188,7 @@ struct upload_run_t
 
     // Where planning continues. Copied before every step, so that a failed step
     // can be repeated from the last durable position.
-    struct resumed_t { upload_ranges_t chunks, pages; };
+    struct resumed_t { index_ranges_t chunks, pages; };
     struct cursor_t
     {
         std::size_t entity{};
@@ -312,7 +277,7 @@ auto upload_run_t::count_objects() const -> std::uint64_t
         {
             const auto chunks = divide_up(file->m_size, chunk_span);
             const auto all = divide_up(file->m_size, content_span) + chunks + page_count(chunks);
-            total += all - std::min(all, range_count(file->m_done_chunks) * 101 + range_count(file->m_done_pages));
+            total += all - std::min(all, ranges_count(file->m_done_chunks) * 101 + ranges_count(file->m_done_pages));
         }
         else total += page_count(static_cast<const upload_folder_t&>(*entity).m_entity_arr.size());
     }
@@ -412,7 +377,7 @@ auto upload_run_t::plan_folder(upload_folder_t& folder, plan_t& plan) -> void
         const auto saved = std::ranges::find_if(folder.m_pages, [&](const auto& page) { return page.id == id; });
         const bool replay = saved != folder.m_pages.end();
         auto content = plan_folder_page(folder, begin, replay ? begin + saved->count : folder.m_entity_arr.size(), replay);
-        if (replay && saved->complete) range_add(work->pages, pages.size());
+        if (replay && saved->complete) ranges_add(work->pages, pages.size());
         std::string next{"null"};
         if (replay ? saved->next != "null" : content.needs_next)
             next = next_page_id("folder-page:", id, address, "folder", *work, plan);
@@ -422,7 +387,7 @@ auto upload_run_t::plan_folder(upload_folder_t& folder, plan_t& plan) -> void
         pages.push_back({std::exchange(id, next), next, std::move(content.content)});
     } while (id != "null");
 
-    const auto finished = range_count(work->pages);
+    const auto finished = ranges_count(work->pages);
     work->left = pages.size() - std::min<std::uint64_t>(pages.size(), finished);
     if (legacy)
         for (const auto& page : pages)
@@ -437,7 +402,7 @@ auto upload_run_t::plan_folder(upload_folder_t& folder, plan_t& plan) -> void
     }
     for (std::size_t index{}; index < pages.size(); ++index)
     {
-        if (range_contains(work->pages, index)) continue;
+        if (ranges_contain(work->pages, index)) continue;
         const auto& page = pages[index];
         const json name{{"name", folder.m_name}, {"parent", parent}, {"next", page.next},
                         {"parent_account", session->owner(parent)}, {"next_account", session->owner(page.next)}};
@@ -509,7 +474,7 @@ auto upload_run_t::plan_page(cursor_t& at, upload_file_t& file, plan_t& plan) ->
         work.retire.create_intents.push_back(at.page_id);
         work.retire.confirmed_blobs.push_back(at.page_id);
     }
-    if (range_contains(at.done->pages, at.page)) return;
+    if (ranges_contain(at.done->pages, at.page)) return;
     const auto& parent = file.m_parent->m_main_id;
     const json name{{"name", file.m_name}, {"size", file.m_size}, {"parent", parent}, {"next", at.next_id},
                     {"parent_account", session->owner(parent)}, {"next_account", session->owner(at.next_id)},
@@ -585,15 +550,15 @@ auto upload_run_t::plan_next(cursor_t& at, plan_t& plan) -> void
         if (upload_finished(file)) { ++at.entity; return; }
         auto done = std::make_shared<resumed_t>(file.m_done_chunks, file.m_done_pages);
         for (std::size_t i{}; i < file.m_chunk_arr.size(); ++i)
-            if (file.m_chunk_arr[i].m_transfer_end && file.m_chunk_arr[i].m_load_end) range_add(done->chunks, i);
+            if (file.m_chunk_arr[i].m_transfer_end && file.m_chunk_arr[i].m_load_end) ranges_add(done->chunks, i);
         for (const auto& page : file.m_pages)
-            if (page.complete) range_add(done->pages, page.begin / page_chunks);
+            if (page.complete) ranges_add(done->pages, page.begin / page_chunks);
         at.file = std::make_shared<entity_work_t>();
         at.file->entity = &file;
         at.file->id = file.m_main_id;
         at.file->chunks = done->chunks;
         at.file->pages = done->pages;
-        at.file->left = chunks + pages - std::min(chunks + pages, range_count(done->chunks) + range_count(done->pages));
+        at.file->left = chunks + pages - std::min(chunks + pages, ranges_count(done->chunks) + ranges_count(done->pages));
         at.done = std::move(done);
         at.page = 0;
         at.page_open = false;
@@ -601,7 +566,7 @@ auto upload_run_t::plan_next(cursor_t& at, plan_t& plan) -> void
     }
     const auto last = std::min((at.page + 1) * page_chunks, chunks);
     if (!at.page_open) plan_page(at, file, plan);
-    while (at.chunk < last && range_contains(at.done->chunks, at.chunk)) ++at.chunk;
+    while (at.chunk < last && ranges_contain(at.done->chunks, at.chunk)) ++at.chunk;
     if (at.chunk < last)
     {
         plan_chunk(at, file, plan);
@@ -612,7 +577,7 @@ auto upload_run_t::plan_next(cursor_t& at, plan_t& plan) -> void
     at.page_id = at.next_id;
     if (++at.page < pages) return;
     // Nothing of it was missing, only the note that it is finished.
-    if (range_count(at.done->chunks) + range_count(at.done->pages) >= chunks + pages)
+    if (ranges_count(at.done->chunks) + ranges_count(at.done->pages) >= chunks + pages)
         plan.complete_already.push_back(at.file);
     at.file.reset();
     at.done.reset();
@@ -866,9 +831,9 @@ auto upload_run_t::complete(std::vector<object_t>& done, const std::string& addr
     std::size_t released{};
     std::uint64_t raw{};
     bool finished{};
-    auto advance = [&](const std::shared_ptr<entity_work_t>& work, upload_ranges_t& ranges, std::uint64_t index)
+    auto advance = [&](const std::shared_ptr<entity_work_t>& work, index_ranges_t& ranges, std::uint64_t index)
     {
-        range_add(ranges, index);
+        ranges_add(ranges, index);
         if (--work->left == 0)
         {
             finish_entity(*work);
@@ -938,7 +903,8 @@ auto upload_run_t::poll() -> void
     if (now >= next_checkpoint) checkpoint();
 }
 
-upload_engine_t::upload_engine_t() : m_state{std::make_shared<upload_engine_state_t>()} {}
+upload_engine_t::upload_engine_t(std::shared_ptr<request_lanes_t> lanes)
+: m_state{std::make_shared<upload_engine_state_t>(std::move(lanes))} {}
 
 upload_engine_t::~upload_engine_t()
 {
@@ -1020,14 +986,14 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
 
     std::vector<std::shared_ptr<entity_work_t>> complete_already;
     std::vector<object_t> objects;
-    std::string address, project, failure;
+    std::string address, failure;
+    std::shared_ptr<request_lanes_t::lane_t> lane;
     const auto limit = state.m_settings.batch_request
         ? std::clamp<std::size_t>(state.m_settings.batch_size, 1, batch_parts) : std::size_t{1};
     bool alone{!state.m_settings.batch_request};
     {
         auto& engine = *m_state;
         std::lock_guard lock{engine.mutex};
-        engine.slots = std::max<std::size_t>(1, state.m_request_slots.load(std::memory_order_relaxed));
         if (!run->error.empty())
         {
             failure = std::exchange(run->error, {});
@@ -1042,11 +1008,10 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
         {
             // Full batches while requests outnumber the free slots, smaller ones when
             // they do not: the last requests then finish sooner.
-            const auto free = engine.slots > engine.lanes_used ? engine.slots - engine.lanes_used : std::size_t{1};
             const auto waiting = std::max<std::uint64_t>(run->undispatched, run->ready);
-            const auto target = static_cast<std::size_t>(std::clamp<std::uint64_t>(divide_up(waiting, free), 1, limit));
+            const auto target = static_cast<std::size_t>(
+                std::clamp<std::uint64_t>(divide_up(waiting, engine.lanes->idle()), 1, limit));
             alone = alone || target == 1;
-            const auto& limiter = google_rate_limiter_t::instance();
             std::tuple<bool, std::size_t, std::size_t> best_key;
             bin_t* best{};
             for (auto& [candidate, bin] : run->bins)
@@ -1054,18 +1019,14 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
                 if (bin.ready.empty()) continue;
                 const bool partial = bin.ready.size() < target;
                 if (partial && bin.building) continue;  // the rest is about to arrive
-                const auto domain = account_project(candidate);
-                const auto health = limiter.health(domain, candidate);
-                const auto used = engine.lanes[candidate];
-                if (health.in_cooldown || used >= health.window ||
-                    engine.project_lanes[domain] >= limiter.project_window(domain)) continue;
+                const auto used = engine.lanes->used(candidate);
+                if (!used) continue;
                 const std::tuple<bool, std::size_t, std::size_t> key{
-                    partial, used, std::numeric_limits<std::size_t>::max() - bin.ready.size()};
+                    partial, *used, std::numeric_limits<std::size_t>::max() - bin.ready.size()};
                 if (best && key >= best_key) continue;
                 best = &bin;
                 best_key = key;
                 address = candidate;
-                project = domain;
             }
             if (best)
             {
@@ -1075,9 +1036,7 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
                 best->ready.erase(best->ready.begin(), end);
                 run->ready -= count;
                 run->undispatched -= std::min<std::uint64_t>(run->undispatched, count);
-                ++engine.lanes[address];
-                ++engine.project_lanes[project];
-                ++engine.lanes_used;
+                lane = engine.lanes->take(address);
             }
         }
     }
@@ -1095,26 +1054,6 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
     }
     if (objects.empty()) return false;
 
-    // The slot count follows the request: it is returned while the request is
-    // parked, and when its callback is destroyed for any reason.
-    struct lane_t
-    {
-        std::shared_ptr<upload_engine_state_t> engine;
-        std::string address, project;
-        bool held{true};
-        lane_t(std::shared_ptr<upload_engine_state_t> state, std::string account, std::string domain)
-        : engine{std::move(state)}, address{std::move(account)}, project{std::move(domain)} {}
-        ~lane_t() { change(false); }
-        auto change(bool hold) -> void
-        {
-            std::lock_guard lock{engine->mutex};
-            if (std::exchange(held, hold) == hold) return;
-            for (auto* count : {&engine->lanes[address], &engine->project_lanes[project], &engine->lanes_used})
-                *count = hold ? *count + 1 : *count - std::min<std::size_t>(*count, 1);
-        }
-    };
-    auto lane = std::make_shared<lane_t>(m_state, address, project);
-
     easy.m_account_context = run->account(address);
     // Saved responses are not needed: IDs are durable, and creating a blob with a
     // known ID can be repeated.
@@ -1129,11 +1068,11 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
     }
     auto* key{batch.interface_get()};
     state.m_end_leases.emplace(key, load_state_t::end_lease_t{
-        {}, run->control, 0, [lane] { lane->change(false); }, [lane] { lane->change(true); return true; }});
+        {}, run->control, 0, [lane] { lane->hold(false); }, [lane] { lane->hold(true); return true; }});
     state.m_end.emplace(key, [run, lane, address, objects = std::make_shared<std::vector<object_t>>(std::move(objects))]
         (std::unique_ptr<curl_easy_t>&)
         {
-            lane->change(false);
+            lane->hold(false);
             run->complete(*objects, address);
         });
     multi.add(std::move(batch));

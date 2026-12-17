@@ -67,6 +67,11 @@ auto upload_progress_show(upload_task_t& task) -> void
     task_progress(task, task.m_progress, task.m_size, task.m_name);
 }
 
+auto download_progress_show(download_task_t& task) -> void
+{
+    task_progress(task, task.m_progress, task.m_size, task.m_name + task.m_note);
+}
+
 auto transfer_slots(const storage_session_t* session, const storage_settings_t& settings) -> std::size_t
 {
     constexpr std::size_t per_account{16}, connections_limit{512};
@@ -137,6 +142,13 @@ auto finish_task(load_task_t& task, task_result_t result, std::string text) -> v
         if (task.m_state && task.m_state->m_upload_engine)
             task.m_state->m_upload_engine->cancel(task.m_control);
     }
+    if (auto* download = dynamic_cast<download_task_t*>(&task); download && download->m_engine)
+    {
+        const bool discard = result == task_result_t::cancelled;
+        if (!download->m_run && discard && task.m_journal) download_discard_saved(*task.m_journal);
+        else if (task.m_state && task.m_state->m_download_engine)
+            task.m_state->m_download_engine->cancel(task.m_control, discard);
+    }
     // Sign-out interrupts work like process shutdown: keep its last durable
     // checkpoint, including the user's explicit pause state, for next login.
     if (task.m_journal && result != task_result_t::signed_out) task.m_journal->finish();
@@ -177,7 +189,7 @@ auto collect_finished_tasks(load_state_t& state, curl_multi_worker_t& multi) -> 
             busy = busy || !ready(upload->m_prepared) || upload->has_pending_allocations() ||
                    upload_run_busy(*upload) || !ready(upload->m_linked);
         if (const auto download{std::dynamic_pointer_cast<download_task_t>(*entry)})
-            busy = busy || !ready(download->m_prepared) ||
+            busy = busy || !ready(download->m_prepared) || download_run_busy(*download) ||
                    (download->m_writer && download->m_writer->has_pending_work());
         if (const auto operation{std::dynamic_pointer_cast<directory_task_t>(*entry)})
             busy = busy || !ready(operation->m_operation);
@@ -558,6 +570,8 @@ auto release_paused_task_resources(load_state_t& state,
         state.m_upload_prefetch->cancel_owner(control);
     if (state.m_upload_engine)
         state.m_upload_engine->suspend(control);
+    if (state.m_download_engine)
+        state.m_download_engine->suspend(control);
     for (auto& [key, entry] : state.m_end_leases)
     {
         if (entry.control == control)
@@ -582,6 +596,7 @@ auto transfer_begin(load_state_t* state, curl_multi_worker_t& multi, curl_easy_t
 {
     using namespace std::chrono_literals;
 
+    state->m_lanes->slots_set(state->m_request_slots.load(std::memory_order_relaxed));
     for (auto entry{state->m_parked.begin()}; entry != state->m_parked.end();)
     {
         auto& request{entry->request};
@@ -1383,6 +1398,7 @@ auto transfer_begin(load_state_t* state, curl_multi_worker_t& multi, curl_easy_t
                     download_fail(*download_task_ptr, error);
                     continue;
                 }
+                if (download_task_ptr->m_engine) continue;
                 download_task_ptr->m_idle_first = download_task_ptr->m_file_arr.begin();
                 download_task_ptr->m_files_remaining=std::ranges::count_if(download_task_ptr->m_file_arr,[](const auto& f) { return !f.m_complete; });
                 for (auto& f:download_task_ptr->m_file_arr)
@@ -1426,6 +1442,12 @@ auto transfer_begin(load_state_t* state, curl_multi_worker_t& multi, curl_easy_t
                 download_idle_update(download_task_ptr->m_file_arr.begin());
             }
             if (!download_task_ptr->m_error.empty()) continue;
+            if (download_task_ptr->m_engine)
+            {
+                if (state->m_download_engine->begin(*state, multi, easy, *download_task_ptr)) return true;
+                if (download_task_ptr->m_result != task_result_t::active) return false;
+                continue;
+            }
             download_writer_poll(*download_task_ptr);
             if (!download_task_ptr->m_error.empty()) continue;
             try
@@ -2754,7 +2776,7 @@ auto acquire_download_destination(load_state_t& state, const std::string& path_u
         {
             if (auto dl = std::dynamic_pointer_cast<download_task_t>(existing))
             {
-                if (!dl->m_writer || !dl->m_writer->has_pending_work())
+                if (!download_run_busy(*dl) && (!dl->m_writer || !dl->m_writer->has_pending_work()))
                 {
                     it = state.m_dest_registry->entries.erase(it);
                     continue;
@@ -2784,7 +2806,10 @@ auto load_pipeline_poll(load_state_t* state) -> void
     {
         auto task = *entry++;
         if (auto download = std::dynamic_pointer_cast<download_task_t>(task))
-            download_writer_poll(*download);
+        {
+            if (download->m_engine) download_run_poll(*download);
+            else download_writer_poll(*download);
+        }
     }
 }
 

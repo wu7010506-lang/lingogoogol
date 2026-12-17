@@ -154,10 +154,10 @@ auto upload_progress_restore(upload_entity_t& entity) -> void
         if (done->is_string()) { upload_mark_finished(entity); return; }
         if (as_file)
         {
-            as_file->m_done_chunks=done->at("c").get<upload_ranges_t>();
-            as_file->m_done_pages=done->at("p").get<upload_ranges_t>();
+            as_file->m_done_chunks=done->at("c").get<index_ranges_t>();
+            as_file->m_done_pages=done->at("p").get<index_ranges_t>();
         }
-        else static_cast<upload_folder_t&>(entity).m_done_pages=done->at("p").get<upload_ranges_t>();
+        else static_cast<upload_folder_t&>(entity).m_done_pages=done->at("p").get<index_ranges_t>();
     }
     const auto stored=entity.m_task->m_journal->progress("upload:"+entity.m_path_local);
     if (!stored) return;

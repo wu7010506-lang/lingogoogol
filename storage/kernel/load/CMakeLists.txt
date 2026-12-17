@@ -12,7 +12,9 @@ target_sources(
         space.cpp
         progress.cpp
         preparation.cpp
+        lanes.cpp
         engine.cpp
+        download.cpp
         request.cpp
         pipeline.cpp
 )

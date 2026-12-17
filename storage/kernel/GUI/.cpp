@@ -914,22 +914,24 @@ auto begin_directory_task(load_state_t* state, std::shared_ptr<storage_session_t
 
 namespace
 {
-    // An upload only has to find its target folder again. Saving everything the
+    // A task only has to find its place in the space again. Saving everything the
     // session knows would copy the index of all browsed folders into every task.
-    auto upload_routing(const storage_session_t& session, const std::string& pos) -> nlohmann::json
+    auto task_routing(const storage_session_t& session, const std::string& pos, bool folder) -> nlohmann::json
     {
         auto owners = nlohmann::json::object(), kinds = nlohmann::json::object();
-        for (const auto& id : {pos, session.root})
+        for (const auto& id : {session.root, pos})
             if (const auto owner = session.find_owner(id))
             {
                 owners[id] = *owner;
-                kinds[id] = "folder";
+                kinds[id] = folder || id == session.root ? "folder" : "file";
             }
         return {{"owners", std::move(owners)}, {"kinds", std::move(kinds)}};
     }
     // Written into new uploads. Tasks without it may contain the reservations of the
     // scheduler that preceded the upload engine.
     constexpr int upload_engine_version{2};
+    // The same for downloads: without it, a started task belongs to the old scheduler.
+    constexpr int download_engine_version{1};
 }
 
 auto begin_upload_batch(load_state_t* state, std::shared_ptr<storage_session_t> session,
@@ -971,7 +973,7 @@ auto begin_upload_batch(load_state_t* state, std::shared_ptr<storage_session_t> 
                                                         {"account_namespace", session->storage_id},
                                                         {"root_directory", lgo::path_generic_utf8(lgo::utf8_path(session->root_path).parent_path())},
                                                         {"root", session->root},
-                                                        {"routing", upload_routing(*session, pos)},
+                                                        {"routing", task_routing(*session, pos, true)},
                                                         {"write_mode", "generated_post"},
                                                         {"upload_engine", upload_engine_version},
                                                         {"content_zstd", state->m_settings.content_zstd && content_zstd_available()}});
@@ -1057,10 +1059,11 @@ auto begin_task(load_state_t* state, std::shared_ptr<storage_session_t> session,
                               {"account_email", session->address}, {"account_namespace", session->storage_id},
                               {"root_directory", lgo::path_generic_utf8(lgo::utf8_path(session->root_path).parent_path())},
                               {"root", session->root},
-                              {"routing", upload ? upload_routing(*session, pos) : session->routing()},
+                              {"routing", task_routing(*session, pos, upload || folder)},
                               {"write_mode", "generated_post"},
                               {"content_zstd",state->m_settings.content_zstd && content_zstd_available()}};
         if (upload) intent["upload_engine"] = upload_engine_version;
+        else intent["download_engine"] = download_engine_version;
         journal = task_journal_t::create(std::move(intent));
     }
     if (session && journal)
@@ -1122,6 +1125,9 @@ auto begin_task(load_state_t* state, std::shared_ptr<storage_session_t> session,
         task->m_type = "download";
         task->m_name = path;
         task->m_pos = pos;
+        task->m_folder = folder;
+        task->m_engine = session && journal && (journal->field("download_engine") ||
+            !journal->field("destination_ready").value_or(false).get<bool>());
         task_row(state, task, "下載：" + path, true);
         if (const auto locked_key = acquire_download_destination(*state, path, task); locked_key)
         {
@@ -1165,10 +1171,13 @@ auto begin_task(load_state_t* state, std::shared_ptr<storage_session_t> session,
                                                                          : nlohmann::json::object();
                                                   if (!saved.value("destination_ready", false))
                                                   {
+                                                      if (task->m_engine)
+                                                          task->m_journal->set("download_engine", download_engine_version);
                                                       std::filesystem::remove_all(lgo::utf8_path(path));
                                                       if (task->m_journal)
                                                           task->m_journal->set("destination_ready", true);
                                                   }
+                                                  if (task->m_engine) return;
                                                   if (!download_manifest_restore(request,*task))
                                                   {
                                                       if (folder) folder_download(&request, task, pos, lgo::utf8_path(path));

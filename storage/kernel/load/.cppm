@@ -101,6 +101,47 @@ export
     struct download_chunk_t;
     struct directory_task_t;
 
+    // Sorted, disjoint, half-open index ranges. Work finishes almost in order, so
+    // a few of them describe any number of finished pieces.
+    using index_ranges_t = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    auto ranges_contain(const index_ranges_t& ranges, std::uint64_t value) -> bool;
+    auto ranges_count(const index_ranges_t& ranges) -> std::uint64_t;
+    auto ranges_add(index_ranges_t& ranges, std::uint64_t value) -> void;
+
+    // The project that a service account belongs to. Google limits both.
+    auto account_project(const std::string& address) -> std::string;
+
+    // Requests in flight, in total and by service account. Both engines share one
+    // pool of request slots; what an account may use at once is up to the limiter.
+    class request_lanes_t : public std::enable_shared_from_this<request_lanes_t>
+    {
+        mutable std::mutex m_mutex;
+        std::size_t m_slots{transfer_slot_count}, m_used{};
+        std::map<std::string, std::size_t> m_accounts, m_projects;
+      public:
+        // Follows one request. The slot is returned while the request is parked,
+        // and when its callback is destroyed for any reason.
+        class lane_t
+        {
+            std::shared_ptr<request_lanes_t> m_pool;
+            std::string m_account, m_project;
+            bool m_held{};
+          public:
+            lane_t(std::shared_ptr<request_lanes_t> pool, std::string account);
+            lane_t(const lane_t&) = delete;
+            ~lane_t();
+            auto hold(bool value) -> void;
+        };
+
+        auto slots_set(std::size_t count) -> void;
+        auto slots() const -> std::size_t;
+        // Never zero: the caller has an idle handle.
+        auto idle() const -> std::size_t;
+        // Requests of this account, or nothing while it must not start another one.
+        auto used(const std::string& account) const -> std::optional<std::size_t>;
+        auto take(std::string account) -> std::shared_ptr<lane_t>;
+    };
+
     class payload_budget_t : public std::enable_shared_from_this<payload_budget_t>
     {
         std::size_t m_capacity{ 64ULL * 1024 * 1024 };
@@ -226,7 +267,7 @@ export
     {
         std::shared_ptr<upload_engine_state_t> m_state;
       public:
-        upload_engine_t();
+        explicit upload_engine_t(std::shared_ptr<request_lanes_t> lanes);
         ~upload_engine_t();
         static auto handles(const upload_task_t& task) -> bool;
         // Returns whether `easy` was consumed by a new request.
@@ -240,6 +281,31 @@ export
     auto upload_run_busy(const upload_task_t& task) -> bool;
     // Hand finished work to the journal without waiting for the disk.
     auto upload_run_checkpoint(upload_task_t& task) -> void;
+
+    // Downloads every task started by this version. Folder, file and chunk indexes
+    // are read in parallel, and workers write each content to its place in the file
+    // as soon as it arrives.
+    struct download_engine_state_t;
+    struct download_run_t;
+    class download_engine_t
+    {
+        std::shared_ptr<download_engine_state_t> m_state;
+      public:
+        explicit download_engine_t(std::shared_ptr<request_lanes_t> lanes);
+        ~download_engine_t();
+        // Returns whether `easy` was consumed by a new request.
+        auto begin(load_state_t& state, curl_multi_worker_t& multi, curl_easy_t& easy, download_task_t& task) -> bool;
+        // Close the files of a stopped task.
+        auto suspend(const std::shared_ptr<request_control_t>& control) -> void;
+        // Also delete its unfinished files when nothing will continue them.
+        auto cancel(const std::shared_ptr<request_control_t>& control, bool discard) -> void;
+    };
+    auto download_run_stop(download_task_t& task) noexcept -> void;
+    // Workers may still write to files of this task.
+    auto download_run_busy(const download_task_t& task) -> bool;
+    auto download_run_poll(download_task_t& task) -> void;
+    // Remove what a task that never ran in this session left on the disk.
+    auto download_discard_saved(task_journal_t& journal) -> void;
 
     struct download_dest_registry_t
     {
@@ -360,7 +426,9 @@ export
         // Budget outlives prefetch pool so lease cleanup stays valid during teardown.
         std::shared_ptr<payload_budget_t> m_payload_budget{ std::make_shared<payload_budget_t>() };
         std::shared_ptr<upload_prefetch_pool_t> m_upload_prefetch{ std::make_shared<upload_prefetch_pool_t>(m_payload_budget, 4) };
-        std::shared_ptr<upload_engine_t> m_upload_engine{ std::make_shared<upload_engine_t>() };
+        std::shared_ptr<request_lanes_t> m_lanes{ std::make_shared<request_lanes_t>() };
+        std::shared_ptr<upload_engine_t> m_upload_engine{ std::make_shared<upload_engine_t>(m_lanes) };
+        std::shared_ptr<download_engine_t> m_download_engine{ std::make_shared<download_engine_t>(m_lanes) };
         std::shared_ptr<download_dest_registry_t> m_dest_registry{ std::make_shared<download_dest_registry_t>() };
         std::atomic_uint64_t m_upload_raw_bytes{};
         std::atomic_uint64_t m_download_raw_bytes{};
@@ -452,10 +520,6 @@ export
         bool m_transfer_started{}, m_load_started{};
     };
 
-    // Sorted, disjoint, half-open index ranges. Work finishes almost in order, so
-    // a few of them describe any number of finished pieces.
-    using upload_ranges_t = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
-
     struct upload_page_t
     {
         std::string id, next;
@@ -487,7 +551,7 @@ export
         bool m_retired{ false };
         std::vector<upload_page_t> m_pages;
         // Finished by the upload engine in an earlier session.
-        upload_ranges_t m_done_chunks, m_done_pages;
+        index_ranges_t m_done_chunks, m_done_pages;
     };
 
     struct upload_folder_t: public upload_entity_t
@@ -504,7 +568,7 @@ export
         bool m_load_end{ false };
         bool m_retired{ false };
         std::vector<upload_page_t> m_pages;
-        upload_ranges_t m_done_pages;
+        index_ranges_t m_done_pages;
     };
 
     inline constexpr std::size_t upload_entity_window{ 32 };
@@ -704,6 +768,7 @@ export
         {
             m_control->cancel();
             if (m_prepared.valid()) m_prepared.wait();
+            download_run_stop(*this);
             m_writer.reset();
             if (m_dest_registry && !m_dest_lock_key.empty())
             {
@@ -718,6 +783,12 @@ export
         }
         std::string m_name{};
         std::string m_pos{};
+        // Transferred by the download engine, which uses none of the file state below.
+        // The other scheduler only continues downloads that an older version started.
+        bool m_engine{};
+        bool m_folder{};
+        std::string m_note;
+        std::shared_ptr<download_run_t> m_run;
         // Failed tasks remain visible; outstanding responses are drained without writes.
         std::string m_error{};
         bool m_io_paused{};
@@ -925,6 +996,7 @@ export
         std::function<void(std::unique_ptr<curl_easy_t>&)> callback) -> void;
     auto task_progress_save(load_task_t& task, bool immediate = false) -> void;
     auto upload_progress_show(upload_task_t& task) -> void;
+    auto download_progress_show(download_task_t& task) -> void;
 
     struct folder_page_plan_t
     {
