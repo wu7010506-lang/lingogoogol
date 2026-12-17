@@ -12,6 +12,7 @@ target_sources(
         space.cpp
         progress.cpp
         preparation.cpp
+        engine.cpp
         request.cpp
         pipeline.cpp
 )

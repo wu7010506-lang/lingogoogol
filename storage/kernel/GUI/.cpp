@@ -551,12 +551,16 @@ auto message_loop(lgo::engine_t* engine, GUI_persistent_t* persistent, curl_mult
 
     auto& easy_idle_arr{persistent->m_easy_idle};
     auto& load_easy_status_map{persistent->m_easy_status};
-    const auto slot_limit = load_state->m_settings.worker_count;
+    const auto slot_limit = transfer_slots(load_state->m_session.get(), load_state->m_settings);
     persistent->m_worker_limit = slot_limit;
+    load_state->m_request_slots.store(slot_limit, std::memory_order_relaxed);
     const auto parts = load_state->m_settings.batch_request ? load_state->m_settings.batch_size : 1;
     const auto max_window = std::numeric_limits<std::size_t>::max();
+    // Directory operations keep every response of this window in memory, so it
+    // follows the configured number and not the automatically raised one.
+    const auto workers = load_state->m_settings.worker_count;
     load_state->m_directory_request_window.store(
-        slot_limit>max_window/parts ? max_window : slot_limit*parts,std::memory_order_relaxed);
+        workers>max_window/parts ? max_window : workers*parts,std::memory_order_relaxed);
     // Retain idle handles when reducing the limit. In-flight handles and their
     // request mode are never reconstructed or cancelled by a settings change.
     while (load_easy_status_map.size()<slot_limit)
@@ -908,6 +912,26 @@ auto begin_directory_task(load_state_t* state, std::shared_ptr<storage_session_t
     state->m_upload_linked = task->m_operation;
 }
 
+namespace
+{
+    // An upload only has to find its target folder again. Saving everything the
+    // session knows would copy the index of all browsed folders into every task.
+    auto upload_routing(const storage_session_t& session, const std::string& pos) -> nlohmann::json
+    {
+        auto owners = nlohmann::json::object(), kinds = nlohmann::json::object();
+        for (const auto& id : {pos, session.root})
+            if (const auto owner = session.find_owner(id))
+            {
+                owners[id] = *owner;
+                kinds[id] = "folder";
+            }
+        return {{"owners", std::move(owners)}, {"kinds", std::move(kinds)}};
+    }
+    // Written into new uploads. Tasks without it may contain the reservations of the
+    // scheduler that preceded the upload engine.
+    constexpr int upload_engine_version{2};
+}
+
 auto begin_upload_batch(load_state_t* state, std::shared_ptr<storage_session_t> session,
                         std::vector<std::string> paths, std::string pos,
                         std::shared_ptr<task_journal_t> journal) -> void
@@ -947,8 +971,9 @@ auto begin_upload_batch(load_state_t* state, std::shared_ptr<storage_session_t> 
                                                         {"account_namespace", session->storage_id},
                                                         {"root_directory", lgo::path_generic_utf8(lgo::utf8_path(session->root_path).parent_path())},
                                                         {"root", session->root},
-                                                        {"routing", session->routing()},
+                                                        {"routing", upload_routing(*session, pos)},
                                                         {"write_mode", "generated_post"},
+                                                        {"upload_engine", upload_engine_version},
                                                         {"content_zstd", state->m_settings.content_zstd && content_zstd_available()}});
     if (session && journal)
     {
@@ -992,20 +1017,10 @@ auto begin_upload_batch(load_state_t* state, std::shared_ptr<storage_session_t> 
                            auto* queue{held_queue.get()};
                            if (!queue)
                                throw std::runtime_error{"No account reserve is available."};
-                           for (const auto& item_path : task->m_batch_paths)
-                           {
-                               const auto fs_path{ lgo::utf8_path(item_path) };
-                               std::error_code ec;
-                               const bool reparse{ lgo::is_reparse_or_symlink(fs_path, ec) };
-                               if (ec) throw std::runtime_error{ "Cannot inspect upload source." };
-                               if (reparse) throw std::runtime_error{ "不支援上傳符號連結或聯結點" };
-                               const bool is_dir{ std::filesystem::is_directory(fs_path, ec) };
-                               if (ec) throw std::runtime_error{ "Cannot inspect upload source directory." };
-                               if (is_dir)
-                                   task->m_top_level_indices.push_back(folder_upload(queue, task, fs_path, &task->m_pos));
-                               else
-                                   task->m_top_level_indices.push_back(file_upload(queue, task, fs_path, &task->m_pos));
-                           }
+                           std::vector<std::filesystem::path> roots;
+                           roots.reserve(task->m_batch_paths.size());
+                           for (const auto& path : task->m_batch_paths) roots.push_back(lgo::utf8_path(path));
+                           task->m_top_level_indices = upload_prepare(queue, task, roots, &task->m_pos);
                            upload_progress_ready(*task);
                        });
     };
@@ -1034,15 +1049,20 @@ auto begin_task(load_state_t* state, std::shared_ptr<storage_session_t> session,
     if (session && session->clearing)
         return;
     if (!journal && session)
-        journal = task_journal_t::create(nlohmann::json{{"kind", kind},
-                                                        {"path", path},
-                                                        {"pos", pos},
-                                                        {"account_path", session->account_path},
-                                                        {"account_email", session->address}, {"account_namespace", session->storage_id},
-                                                        {"root_directory", lgo::path_generic_utf8(lgo::utf8_path(session->root_path).parent_path())},
-                                                        {"root", session->root}, {"routing",session->routing()},
-                                                        {"write_mode", "generated_post"},
-                                                        {"content_zstd",state->m_settings.content_zstd && content_zstd_available()}});
+    {
+        nlohmann::json intent{{"kind", kind},
+                              {"path", path},
+                              {"pos", pos},
+                              {"account_path", session->account_path},
+                              {"account_email", session->address}, {"account_namespace", session->storage_id},
+                              {"root_directory", lgo::path_generic_utf8(lgo::utf8_path(session->root_path).parent_path())},
+                              {"root", session->root},
+                              {"routing", upload ? upload_routing(*session, pos) : session->routing()},
+                              {"write_mode", "generated_post"},
+                              {"content_zstd",state->m_settings.content_zstd && content_zstd_available()}};
+        if (upload) intent["upload_engine"] = upload_engine_version;
+        journal = task_journal_t::create(std::move(intent));
+    }
     if (session && journal)
     {
         if (const auto routing = journal->field("routing"))

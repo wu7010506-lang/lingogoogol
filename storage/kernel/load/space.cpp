@@ -16,6 +16,12 @@ auto storage_session_t::owner(const std::string& id) const -> std::string
     std::lock_guard lock{routing_mutex};
     return owners.at(id);
 }
+auto storage_session_t::find_owner(const std::string& id) const -> std::optional<std::string>
+{
+    std::lock_guard lock{routing_mutex};
+    const auto found = owners.find(id);
+    return found == owners.end() ? std::nullopt : std::optional{found->second};
+}
 auto storage_session_t::kind(const std::string& id) const -> std::string
 {
     std::lock_guard lock{routing_mutex};
@@ -41,6 +47,11 @@ auto storage_session_t::observe(const std::string& id, const nlohmann::json& nam
 }
 auto storage_session_t::choose(std::uint64_t units, const google_rate_limiter_t* limiter) -> std::string
 {
+    return choose_many({&units, 1}, limiter).front();
+}
+auto storage_session_t::choose_many(std::span<const std::uint64_t> units, const google_rate_limiter_t* limiter)
+    -> std::vector<std::string>
+{
     std::lock_guard lock{routing_mutex};
     if (accounts.empty()) throw std::runtime_error{"請先關聯服務帳戶"};
     const auto& rate_limiter = limiter ? *limiter : google_rate_limiter_t::instance();
@@ -49,11 +60,13 @@ auto storage_session_t::choose(std::uint64_t units, const google_rate_limiter_t*
     // Generated ID refills do not create blobs and never skew write routing.
     struct candidate_t
     {
-        std::string address;
+        const std::string* address{};
         std::string project;
         int tier{};
         std::int64_t cooldown_ms{};
-        std::uint64_t account_load{};
+        std::uint64_t* account_load{};
+        std::uint64_t* project_load{};
+        std::uint64_t project_accounts{};
     };
     std::vector<candidate_t> candidates;
     candidates.reserve(accounts.size());
@@ -66,35 +79,39 @@ auto storage_session_t::choose(std::uint64_t units, const google_rate_limiter_t*
         if (health.quota_exhausted) continue;
         const int tier = health.auth_degraded ? 2 : (health.in_cooldown ? 1 : 0);
         const auto cooldown_ms = health.in_cooldown ? health.cooldown_remaining.count() : std::int64_t{0};
-        candidates.push_back({address, project, tier, cooldown_ms, account_units[address]});
+        candidates.push_back({&address, project, tier, cooldown_ms, &account_units[address], &project_units[project]});
         ++project_eligible[project];
     }
     if (candidates.empty())
         throw std::runtime_error{"所有服務帳戶均已達配額上限，請稍後重試或新增服務帳戶"};
+    for (auto& candidate : candidates)
+        candidate.project_accounts = std::max<std::size_t>(1, project_eligible[candidate.project]);
 
-    auto better = [&](const candidate_t& lhs, const candidate_t& rhs) -> bool
+    auto better = [](const candidate_t& lhs, const candidate_t& rhs) -> bool
     {
         if (lhs.tier != rhs.tier) return lhs.tier < rhs.tier;
         if (lhs.cooldown_ms != rhs.cooldown_ms) return lhs.cooldown_ms < rhs.cooldown_ms;
-        const auto ua = project_units[lhs.project];
-        const auto ub = project_units[rhs.project];
-        const auto ca = static_cast<std::uint64_t>(std::max<std::size_t>(1, project_eligible[lhs.project]));
-        const auto cb = static_cast<std::uint64_t>(std::max<std::size_t>(1, project_eligible[rhs.project]));
-        const auto norm_a = static_cast<unsigned __int128>(ua) * cb;
-        const auto norm_b = static_cast<unsigned __int128>(ub) * ca;
+        const auto norm_a = static_cast<unsigned __int128>(*lhs.project_load) * rhs.project_accounts;
+        const auto norm_b = static_cast<unsigned __int128>(*rhs.project_load) * lhs.project_accounts;
         if (norm_a != norm_b) return norm_a < norm_b;
-        if (lhs.account_load != rhs.account_load) return lhs.account_load < rhs.account_load;
-        return lhs.address < rhs.address;
+        if (*lhs.account_load != *rhs.account_load) return *lhs.account_load < *rhs.account_load;
+        return *lhs.address < *rhs.address;
     };
-    const auto best = std::ranges::min_element(candidates, better);
     auto add_saturated = [](std::uint64_t current, std::uint64_t delta) -> std::uint64_t
     {
         constexpr auto max_u64 = (std::numeric_limits<std::uint64_t>::max)();
         return max_u64 - current < delta ? max_u64 : current + delta;
     };
-    project_units[best->project] = add_saturated(project_units[best->project], units);
-    account_units[best->address] = add_saturated(account_units[best->address], units);
-    return best->address;
+    std::vector<std::string> result;
+    result.reserve(units.size());
+    for (const auto amount : units)
+    {
+        const auto best = std::ranges::min_element(candidates, better);
+        *best->project_load = add_saturated(*best->project_load, amount);
+        *best->account_load = add_saturated(*best->account_load, amount);
+        result.push_back(*best->address);
+    }
+    return result;
 }
 auto storage_session_t::routing() const -> nlohmann::json
 {

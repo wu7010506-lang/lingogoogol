@@ -216,6 +216,31 @@ export
         auto has_pending_work() const -> bool;
     };
 
+    // Uploads every task that uses pre-generated blob IDs. A planner per task
+    // reserves IDs in bulk, shared builders read and encode, and the GUI thread only
+    // hands finished requests to idle slots. Every blob of a file can be created in
+    // any order, because the tree becomes visible when its root is linked last.
+    struct upload_engine_state_t;
+    struct upload_run_t;
+    class upload_engine_t
+    {
+        std::shared_ptr<upload_engine_state_t> m_state;
+      public:
+        upload_engine_t();
+        ~upload_engine_t();
+        static auto handles(const upload_task_t& task) -> bool;
+        // Returns whether `easy` was consumed by a new request.
+        auto begin(load_state_t& state, curl_multi_worker_t& multi, curl_easy_t& easy, upload_task_t& task) -> bool;
+        // Release the memory and the share of the window that a stopped task holds.
+        auto suspend(const std::shared_ptr<request_control_t>& control) -> void;
+        auto cancel(const std::shared_ptr<request_control_t>& control) -> void;
+    };
+    // Waits for the planner, which reads the entities of the task.
+    auto upload_run_stop(upload_task_t& task) noexcept -> void;
+    auto upload_run_busy(const upload_task_t& task) -> bool;
+    // Hand finished work to the journal without waiting for the disk.
+    auto upload_run_checkpoint(upload_task_t& task) -> void;
+
     struct download_dest_registry_t
     {
         mutable std::mutex mutex{};
@@ -267,11 +292,15 @@ export
         }
         auto remember(const std::string& id, const std::string& owner, std::string kind = {}) -> void;
         auto owner(const std::string& id) const -> std::string;
+        auto find_owner(const std::string& id) const -> std::optional<std::string>;
         auto kind(const std::string& id) const -> std::string;
         auto bind(curl_easy_t& request, const std::string& id) const -> void;
         auto observe(const std::string& id, const nlohmann::json& name,
                      const nlohmann::json& content = nullptr) -> void;
         auto choose(std::uint64_t units, const google_rate_limiter_t* limiter = nullptr) -> std::string;
+        // One account per entry, balanced as if choose() had been called for each.
+        auto choose_many(std::span<const std::uint64_t> units, const google_rate_limiter_t* limiter = nullptr)
+            -> std::vector<std::string>;
         auto routing() const -> nlohmann::json;
         auto restore_routing(const nlohmann::json& saved) -> void;
         auto forget(const std::vector<std::string>& ids) -> void;
@@ -284,6 +313,8 @@ export
         // The GUI publishes the logical dispatch window; background directory
         // coordinators must not read mutable settings across threads.
         std::atomic_size_t m_directory_request_window{transfer_slot_count*100};
+        // Requests that may run at once; published with the window above.
+        std::atomic_size_t m_request_slots{transfer_slot_count};
         std::function<void(std::string, std::function<void(bool)>)> m_confirm;
         std::function<void()> m_settings_page;
         std::function<void()> m_clear_page;
@@ -329,6 +360,7 @@ export
         // Budget outlives prefetch pool so lease cleanup stays valid during teardown.
         std::shared_ptr<payload_budget_t> m_payload_budget{ std::make_shared<payload_budget_t>() };
         std::shared_ptr<upload_prefetch_pool_t> m_upload_prefetch{ std::make_shared<upload_prefetch_pool_t>(m_payload_budget, 4) };
+        std::shared_ptr<upload_engine_t> m_upload_engine{ std::make_shared<upload_engine_t>() };
         std::shared_ptr<download_dest_registry_t> m_dest_registry{ std::make_shared<download_dest_registry_t>() };
         std::atomic_uint64_t m_upload_raw_bytes{};
         std::atomic_uint64_t m_download_raw_bytes{};
@@ -420,6 +452,10 @@ export
         bool m_transfer_started{}, m_load_started{};
     };
 
+    // Sorted, disjoint, half-open index ranges. Work finishes almost in order, so
+    // a few of them describe any number of finished pieces.
+    using upload_ranges_t = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
     struct upload_page_t
     {
         std::string id, next;
@@ -450,6 +486,8 @@ export
         bool m_load_end{ false };
         bool m_retired{ false };
         std::vector<upload_page_t> m_pages;
+        // Finished by the upload engine in an earlier session.
+        upload_ranges_t m_done_chunks, m_done_pages;
     };
 
     struct upload_folder_t: public upload_entity_t
@@ -466,6 +504,7 @@ export
         bool m_load_end{ false };
         bool m_retired{ false };
         std::vector<upload_page_t> m_pages;
+        upload_ranges_t m_done_pages;
     };
 
     inline constexpr std::size_t upload_entity_window{ 32 };
@@ -522,6 +561,8 @@ export
         std::set<std::size_t> m_alloc_entities_inflight;
         std::deque<upload_alloc_result_t> m_alloc_ready;
         std::vector<std::future<void>> m_alloc_futures;
+        // State inside the upload engine, which replaces the scheduler above.
+        std::shared_ptr<upload_run_t> m_run;
 
         auto has_pending_allocations() const -> bool
         {
@@ -535,6 +576,7 @@ export
         }
         auto reset_scheduler_state() -> void
         {
+            upload_run_stop(*this);
             ++m_alloc_generation;
             m_scheduler_initialized = false;
             m_scan_index = 0;
@@ -549,6 +591,7 @@ export
             // Preparation and allocation workers capture this task; join before member destruction.
             m_control->cancel();
             if (m_prepared.valid()) m_prepared.wait();
+            upload_run_stop(*this);
             wait_allocations();
             for (auto& f : m_alloc_futures)
                 if (f.valid()) f.wait();
@@ -713,6 +756,11 @@ export
         upload_folder_t* parent
     )
     -> std::size_t;
+    // Any number of files and folders, with one durable record per few thousand
+    // entities. Returns the index of each root.
+    auto upload_prepare(blob_queue_t* blob_queue, upload_task_t* task,
+                        const std::vector<std::filesystem::path>& roots, upload_folder_t* parent)
+        -> std::vector<std::size_t>;
 
     auto file_download
     (
@@ -857,6 +905,8 @@ export
     auto upload_progress_restore(upload_entity_t& entity) -> void;
     auto upload_progress_ready(upload_task_t& task) -> void;
     auto upload_finished(const upload_entity_t& entity) -> bool;
+    // Set every counter of an entity whose blobs all exist.
+    auto upload_mark_finished(upload_entity_t& entity) -> void;
     auto upload_retire_chunk_after_transfer(upload_file_t& file, std::size_t chunk_index) -> bool;
     auto upload_retire_chunk_after_load(upload_file_t& file, std::size_t chunk_index) -> bool;
     auto upload_retire_chunks_after_load(upload_file_t& file, std::size_t begin_index, std::size_t count) -> bool;
@@ -874,6 +924,20 @@ export
     auto download_on_end(download_task_t& task, CURL* key,
         std::function<void(std::unique_ptr<curl_easy_t>&)> callback) -> void;
     auto task_progress_save(load_task_t& task, bool immediate = false) -> void;
+    auto upload_progress_show(upload_task_t& task) -> void;
+
+    struct folder_page_plan_t
+    {
+        nlohmann::json content = nlohmann::json::array();
+        std::size_t next_cursor{};
+        bool needs_next{};
+    };
+    auto plan_folder_page(const upload_folder_t& folder, std::size_t begin, std::size_t end, bool replay)
+        -> folder_page_plan_t;
+
+    // Requests that these accounts can keep busy. Google runs the parts of a batch
+    // one after another, so throughput comes from many batches at the same time.
+    auto transfer_slots(const storage_session_t* session, const storage_settings_t& settings) -> std::size_t;
 
     constexpr std::uint64_t content_size_max{ 25000 };
     constexpr std::uint64_t content_size_max_base64{ 18750 };

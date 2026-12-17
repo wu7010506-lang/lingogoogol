@@ -32,62 +32,6 @@ namespace
             queue->get(count,&task->m_control->cancelled,task->m_control);
     }
 
-    struct folder_page_plan_t
-    {
-        nlohmann::json content = nlohmann::json::array();
-        std::size_t next_cursor{};
-        bool needs_next{};
-    };
-
-    auto plan_folder_page(const upload_folder_t& folder, std::size_t begin, std::size_t end, bool replay)
-        -> folder_page_plan_t
-    {
-        folder_page_plan_t plan;
-        plan.next_cursor = begin;
-        while (plan.next_cursor < end)
-        {
-            const std::size_t element_entity_i{ folder.m_entity_arr[plan.next_cursor] };
-            const upload_entity_t* element_entity{ folder.m_task->m_entity_arr[element_entity_i].get() };
-            const auto account_of = [&](const std::string& id) -> std::string
-            {
-                return folder.m_task->m_session ? folder.m_task->m_session->owner(id) : "null";
-            };
-            if (element_entity->m_type == "file")
-            {
-                const auto* element_file{ dynamic_cast<const upload_file_t*>(element_entity) };
-                plan.content.push_back(nlohmann::json{
-                    { "id", element_file->m_main_id },
-                    { "account", account_of(element_file->m_main_id) },
-                    { "type", "file" },
-                    { "name", element_file->m_name },
-                    { "size", element_file->m_size }
-                });
-            }
-            else if (element_entity->m_type == "folder")
-            {
-                const auto* element_folder{ dynamic_cast<const upload_folder_t*>(element_entity) };
-                plan.content.push_back(nlohmann::json{
-                    { "id", element_folder->m_main_id },
-                    { "account", account_of(element_folder->m_main_id) },
-                    { "type", "folder" },
-                    { "name", element_folder->m_name }
-                });
-            }
-            else
-            {
-                throw std::runtime_error{"Unknown upload entity type."};
-            }
-            if (!replay && (plan.content.size() == 100 || plan.content.dump().size() > content_size_max))
-            {
-                plan.content.erase(plan.content.end() - 1);
-                plan.needs_next = true;
-                break;
-            }
-            ++plan.next_cursor;
-        }
-        return plan;
-    }
-
     auto entity_dispatch_done(const upload_task_t& task, std::size_t idx) -> bool
     {
         const auto* entity = task.m_entity_arr[idx].get();
@@ -118,12 +62,81 @@ namespace
     }
 } // namespace
 
+auto upload_progress_show(upload_task_t& task) -> void
+{
+    task_progress(task, task.m_progress, task.m_size, task.m_name);
+}
+
+auto transfer_slots(const storage_session_t* session, const storage_settings_t& settings) -> std::size_t
+{
+    constexpr std::size_t per_account{16}, connections_limit{512};
+    const auto useful = session ? session->accounts.size() * per_account : std::size_t{};
+    return std::max(settings.worker_count, std::min(useful, connections_limit));
+}
+
+auto plan_folder_page(const upload_folder_t& folder, std::size_t begin, std::size_t end, bool replay)
+    -> folder_page_plan_t
+{
+    folder_page_plan_t plan;
+    plan.next_cursor = begin;
+    std::size_t length{1}; // of plan.content.dump(), without its last bracket
+    while (plan.next_cursor < end)
+    {
+        const std::size_t element_entity_i{ folder.m_entity_arr[plan.next_cursor] };
+        const upload_entity_t* element_entity{ folder.m_task->m_entity_arr[element_entity_i].get() };
+        const auto account_of = [&](const std::string& id) -> std::string
+        {
+            return folder.m_task->m_session ? folder.m_task->m_session->owner(id) : "null";
+        };
+        if (element_entity->m_type == "file")
+        {
+            const auto* element_file{ dynamic_cast<const upload_file_t*>(element_entity) };
+            plan.content.push_back(nlohmann::json{
+                { "id", element_file->m_main_id },
+                { "account", account_of(element_file->m_main_id) },
+                { "type", "file" },
+                { "name", element_file->m_name },
+                { "size", element_file->m_size }
+            });
+        }
+        else if (element_entity->m_type == "folder")
+        {
+            const auto* element_folder{ dynamic_cast<const upload_folder_t*>(element_entity) };
+            plan.content.push_back(nlohmann::json{
+                { "id", element_folder->m_main_id },
+                { "account", account_of(element_folder->m_main_id) },
+                { "type", "folder" },
+                { "name", element_folder->m_name }
+            });
+        }
+        else
+        {
+            throw std::runtime_error{"Unknown upload entity type."};
+        }
+        length += plan.content.back().dump().size() + 1;
+        if (!replay && (plan.content.size() == 100 || length > content_size_max))
+        {
+            plan.content.erase(plan.content.end() - 1);
+            plan.needs_next = true;
+            break;
+        }
+        ++plan.next_cursor;
+    }
+    return plan;
+}
+
 auto finish_task(load_task_t& task, task_result_t result, std::string text) -> void
 {
     if (task.m_result != task_result_t::active) return;
     if (result != task_result_t::completed) task.m_control->cancel();
     if (task.m_state && task.m_state->m_upload_prefetch)
         task.m_state->m_upload_prefetch->cancel_owner(task.m_control);
+    if (auto* upload = dynamic_cast<upload_task_t*>(&task))
+    {
+        upload_run_checkpoint(*upload);
+        if (task.m_state && task.m_state->m_upload_engine)
+            task.m_state->m_upload_engine->cancel(task.m_control);
+    }
     // Sign-out interrupts work like process shutdown: keep its last durable
     // checkpoint, including the user's explicit pause state, for next login.
     if (task.m_journal && result != task_result_t::signed_out) task.m_journal->finish();
@@ -161,7 +174,8 @@ auto collect_finished_tasks(load_state_t& state, curl_multi_worker_t& multi) -> 
             { return !future.valid() || future.wait_for(0s) == std::future_status::ready; };
         bool busy{multi.pending(task.m_control)};
         if (const auto upload{std::dynamic_pointer_cast<upload_task_t>(*entry)})
-            busy = busy || !ready(upload->m_prepared) || upload->has_pending_allocations() || !ready(upload->m_linked);
+            busy = busy || !ready(upload->m_prepared) || upload->has_pending_allocations() ||
+                   upload_run_busy(*upload) || !ready(upload->m_linked);
         if (const auto download{std::dynamic_pointer_cast<download_task_t>(*entry)})
             busy = busy || !ready(download->m_prepared) ||
                    (download->m_writer && download->m_writer->has_pending_work());
@@ -542,6 +556,8 @@ auto release_paused_task_resources(load_state_t& state,
     if (!control) return;
     if (state.m_upload_prefetch)
         state.m_upload_prefetch->cancel_owner(control);
+    if (state.m_upload_engine)
+        state.m_upload_engine->suspend(control);
     for (auto& [key, entry] : state.m_end_leases)
     {
         if (entry.control == control)
@@ -792,7 +808,13 @@ auto transfer_begin(load_state_t* state, curl_multi_worker_t& multi, curl_easy_t
                     continue;
                 }
             }
-            // Downloads consume no reserved blobs. Apply the upload reserve only here.
+            if (state->m_upload_engine && upload_engine_t::handles(*upload_task_ptr))
+            {
+                if (state->m_upload_engine->begin(*state, multi, easy, *upload_task_ptr)) return true;
+                continue;
+            }
+            // Only tasks saved before pre-generated IDs existed get here: their blobs
+            // were created empty beforehand and are now patched in a fixed order.
 
             auto entity_i{ upload_task_ptr->m_begin_progress };
             if (entity_i == upload_task_ptr->m_entity_arr.end())
@@ -1579,11 +1601,11 @@ auto upload_complete(upload_entity_t* entity) -> void
         }
     }
 
-    task_progress_save(*task, false);
+    if (!task->m_run) task_progress_save(*task, false);
     if (task->m_end_progress == task->m_entity_arr.end())
     {
         if (task->m_linked.valid()) return;
-        if (task->m_journal) task->m_journal->flush();
+        if (task->m_run) upload_run_checkpoint(*task);
         if (task->m_entity_arr.empty()) return;
         std::vector<nlohmann::json> links;
         auto make_link = [&](upload_entity_t* target)
@@ -1636,8 +1658,11 @@ auto upload_complete(upload_entity_t* entity) -> void
         task->m_linked =
             std::async(std::launch::async,
                        [previous = task->m_state->m_upload_linked, pos = task->m_pos.m_main_id,
-                        links = std::move(links), session = task->m_session, control = task->m_control]
+                        links = std::move(links), session = task->m_session, control = task->m_control,
+                        journal = task->m_journal]
                        {
+                           // The disk must know that everything exists before it becomes visible.
+                           if (journal) journal->flush();
                            if (previous.valid())
                            {
                                previous.wait();

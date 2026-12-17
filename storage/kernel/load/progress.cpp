@@ -70,6 +70,35 @@ auto upload_finished(const upload_entity_t& entity) -> bool
     if (folder.m_retired) return true;
     return folder.m_load_end && folder.m_folder_load_end_progress==folder.m_entity_arr.size();
 }
+auto upload_mark_finished(upload_entity_t& entity) -> void
+{
+    if (auto* file=dynamic_cast<upload_file_t*>(&entity))
+    {
+        file->m_next_id = "null";
+        file->m_chunk_cover_progress = file->m_size;
+        file->m_file_load_begin_progress = 0;
+        file->m_file_load_end_progress = 0;
+        file->m_chunk_load_begin_progress = 0;
+        file->m_chunk_load_end_progress = 0;
+        file->m_chunk_transfer_end_progress = 0;
+        file->m_load_end = true;
+        file->m_retired = true;
+        file->m_pages = {};
+        file->m_chunk_arr = {};
+        file->m_done_chunks = {};
+        file->m_done_pages = {};
+        return;
+    }
+    auto& folder=static_cast<upload_folder_t&>(entity);
+    folder.m_next_id = "null";
+    folder.m_folder_load_begin_progress = folder.m_entity_arr.size();
+    folder.m_folder_load_end_progress = folder.m_entity_arr.size();
+    folder.m_entity_load_end.assign(folder.m_entity_arr.size(), true);
+    folder.m_load_end = true;
+    folder.m_retired = true;
+    folder.m_pages = {};
+    folder.m_done_pages = {};
+}
 auto upload_progress_save(upload_entity_t& entity, bool immediate) -> void
 {
     if (!entity.m_task->m_journal) return;
@@ -116,27 +145,27 @@ auto upload_progress_save(upload_entity_t& entity, bool immediate) -> void
 auto upload_progress_restore(upload_entity_t& entity) -> void
 {
     if (!entity.m_task->m_journal) return;
+    auto* as_file=dynamic_cast<upload_file_t*>(&entity);
+    const auto& main_id=as_file ? as_file->m_main_id : static_cast<upload_folder_t&>(entity).m_main_id;
+    if (const auto done=entity.m_task->m_journal->field("done:"+main_id))
+    {
+        // Written by the upload engine; it outranks an older progress file, which
+        // still lists the blob IDs of chunks that were not finished then.
+        if (done->is_string()) { upload_mark_finished(entity); return; }
+        if (as_file)
+        {
+            as_file->m_done_chunks=done->at("c").get<upload_ranges_t>();
+            as_file->m_done_pages=done->at("p").get<upload_ranges_t>();
+        }
+        else static_cast<upload_folder_t&>(entity).m_done_pages=done->at("p").get<upload_ranges_t>();
+    }
     const auto stored=entity.m_task->m_journal->progress("upload:"+entity.m_path_local);
     if (!stored) return;
     const auto& s=*stored;
-    if (auto* file=dynamic_cast<upload_file_t*>(&entity))
+    if (auto* file=as_file)
     {
         if (s.at("main_id")!=file->m_main_id) throw std::runtime_error{"Saved upload identity changed."};
-        if (s.value("finished", false))
-        {
-            file->m_next_id = "null";
-            file->m_chunk_cover_progress = file->m_size;
-            file->m_file_load_begin_progress = 0;
-            file->m_file_load_end_progress = 0;
-            file->m_chunk_load_begin_progress = 0;
-            file->m_chunk_load_end_progress = 0;
-            file->m_chunk_transfer_end_progress = 0;
-            file->m_load_end = true;
-            file->m_retired = true;
-            file->m_pages.clear();
-            file->m_chunk_arr.clear();
-            return;
-        }
+        if (s.value("finished", false)) { upload_mark_finished(*file); return; }
         file->m_next_id=s.at("next_id");
         file->m_chunk_cover_progress=s.at("chunk_cover_progress");
         file->m_file_load_begin_progress=s.at("file_load_begin_progress");
@@ -156,17 +185,7 @@ auto upload_progress_restore(upload_entity_t& entity) -> void
     {
         auto& folder=static_cast<upload_folder_t&>(entity);
         if (s.at("main_id")!=folder.m_main_id) throw std::runtime_error{"Saved upload identity changed."};
-        if (s.value("finished", false))
-        {
-            folder.m_next_id = "null";
-            folder.m_folder_load_begin_progress = folder.m_entity_arr.size();
-            folder.m_folder_load_end_progress = folder.m_entity_arr.size();
-            std::ranges::fill(folder.m_entity_load_end, true);
-            folder.m_load_end = true;
-            folder.m_retired = true;
-            folder.m_pages.clear();
-            return;
-        }
+        if (s.value("finished", false)) { upload_mark_finished(folder); return; }
         folder.m_next_id=s.at("next_id");
         folder.m_folder_load_begin_progress=s.at("folder_load_begin_progress");
         folder.m_entity_load_end=s.at("entity_load_end").get<std::vector<bool>>();
@@ -314,8 +333,14 @@ auto upload_progress_ready(upload_task_t& task) -> void
     for (const auto& entity:task.m_entity_arr)
         if (const auto* file=dynamic_cast<const upload_file_t*>(entity.get()))
         {
-            if (upload_finished(*file)) task.m_progress += file->m_size;
-            else for (const auto& c:file->m_chunk_arr) if (c.m_transfer_end) task.m_progress+=c.m_size;
+            if (upload_finished(*file)) { task.m_progress += file->m_size; continue; }
+            constexpr auto span = content_size_max_base64 * 100;
+            for (const auto& [first, last] : file->m_done_chunks)
+                task.m_progress += std::min(file->m_size, last * span) - std::min(file->m_size, first * span);
+            for (std::size_t i{}; i < file->m_chunk_arr.size(); ++i)
+                if (file->m_chunk_arr[i].m_transfer_end && std::ranges::none_of(file->m_done_chunks,
+                        [&](const auto& range) { return range.first <= i && i < range.second; }))
+                    task.m_progress += file->m_chunk_arr[i].m_size;
         }
     if (task.m_journal)
     {
