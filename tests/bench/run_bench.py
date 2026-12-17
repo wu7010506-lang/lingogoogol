@@ -77,6 +77,12 @@ def sample_data(work, name):
     return root
 
 
+def argument(path, run):
+    """Relative if possible: argv of the client is in the ANSI code page."""
+    path, run = path.resolve(), run.resolve()
+    return os.path.relpath(path, run) if path.drive == run.drive else str(path)
+
+
 def run_client(args, client, run):
     environment = dict(os.environ, PATH=args.path + os.pathsep + os.environ["PATH"])
     for name, value in pairs(args.client):
@@ -109,8 +115,8 @@ def live(args, work):
             (run / name).unlink(missing_ok=True)
     if not args.resume:
         shutil.rmtree(run / "downloaded", ignore_errors=True)
-    code, _ = run_client(args, [args.exe, "--live", os.path.relpath(pathlib.Path(args.live).resolve(), run),
-                                "--src", os.path.relpath(source.resolve(), run)], run)
+    code, _ = run_client(args, [args.exe, "--live", argument(pathlib.Path(args.live), run),
+                                "--src", argument(source, run)], run)
     log = run / "http.log"
     found = collections.Counter()
     if log.exists():
@@ -165,9 +171,7 @@ def main():
             if server.poll() is not None:
                 raise SystemExit("mock failed: " + (run / "mock.log").read_text(encoding="utf-8"))
             time.sleep(0.1)
-        client = [args.exe, "--host", f"https://127.0.0.1:{args.port}",
-                  # Relative: argv of the client is in the ANSI code page.
-                  "--src", os.path.relpath(source.resolve(), run)]
+        client = [args.exe, "--host", f"https://127.0.0.1:{args.port}", "--src", argument(source, run)]
         code, text = run_client(args, client, run)
         for line in text.splitlines():
             if line.startswith("SERVER "):

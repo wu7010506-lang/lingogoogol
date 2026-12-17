@@ -90,8 +90,8 @@ namespace
     #ifdef LGO_HAVE_ZLIB
     auto deflate_section(std::string_view text) -> section_t
     {
-        // Content is Base64, where matching earlier text gains nothing: Huffman
-        // coding alone is smaller and four times faster than the default strategy.
+        // Content is random letters and digits, where matching earlier text gains nothing:
+        // Huffman coding alone is smaller and four times faster than the default strategy.
         struct deflater_t
         {
             z_stream stream{};

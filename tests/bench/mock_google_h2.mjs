@@ -106,6 +106,8 @@ const stats = {
     contentBytes: 0, perAccountPeak: 0, aborted: 0,
 };
 let nextId = 1, firstCreate = 0, lastCreate = 0;
+// Like the real ones, IDs never repeat, not even after a restart of this server.
+const series = Date.now().toString(36).padStart(9, '0');
 
 const accountOf = headers => {
     const token = /^Bearer tok\.(.+)$/.exec(headers.authorization ?? '')?.[1];
@@ -130,7 +132,7 @@ const apply = (account, method, target, body) => {
     if (method === 'GET' && url.pathname === '/drive/v3/files/generateIds') {
         const count = Number(url.searchParams.get('count') ?? 10);
         ++stats.ids;
-        const ids = Array.from({ length: count }, () => `mock${String(nextId++).padStart(29, '0')}`);
+        const ids = Array.from({ length: count }, () => `mock${series}${String(nextId++).padStart(20, '0')}`);
         return [200, JSON.stringify({ space: url.searchParams.get('space') ?? 'drive', ids })];
     }
     const id = /^\/drive\/v3\/files\/([^/]+)$/.exec(url.pathname)?.[1];

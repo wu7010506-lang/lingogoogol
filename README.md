@@ -12,10 +12,11 @@
 | --- | --- |
 | `main` | 由作者親自撰寫的版本。 |
 | `storage_ai` | 由 Antigravity 與 Codex 協作開發的版本。 |
+| `perf/one-fast-stable` | 整合先前各效能分支後的單一版本，以速度與穩定為目標；量測結果見 [TRANSFER_EFFICIENCY.md](TRANSFER_EFFICIENCY.md)。 |
 
 ## 無上限容量的設計
 
-檔案內容經過 Base64URL 編碼，分散儲存在多個 Google Drive 物件的 `description` 欄位，再透過索引串接與還原。資料夾結構與檔案名稱也由程式管理，因此可以持續新增分塊，擴展儲存規模。
+檔案內容經過文字編碼，分散儲存在多個 Google Drive 物件的 `description` 欄位，再透過索引串接與還原。資料夾結構與檔案名稱也由程式管理，因此可以持續新增分塊，擴展儲存規模。
 
 這裡的「無上限」指程式沒有預設的總容量配額；實際可用規模仍受 Google Drive 的物件數量限制、API 配額、請求頻率、帳戶權限與服務政策影響。
 
@@ -27,14 +28,16 @@
 
 | 模式 | 每個完整 content blob 的原始檔案 bytes | description 字元上限 |
 | --- | ---: | ---: |
-| base64url | 18,750 | 25,000 |
-| base64url + content_zstd | 18,750，不擴大切片 | 壓縮有效時減少 |
+| 不壓縮 | 18,750 | 25,000，其餘約 255 字元放在 name |
+| content_zstd | 18,750，不擴大切片 | 壓縮有效時減少 |
+
+新上傳的內容使用只含英文字母與數字的編碼（name 標記 `"e":"62"`）。Google 會把 `description` 拆成單字建立搜尋索引，Base64URL 的 `-` 與 `_` 讓每片多出約 390 個不重複的字，帳戶因此每隔一陣子就停止寫入 20–200 秒；沒有分隔符號時整片只算一個字，實測不再停頓。60 個符號各代表 6 bits，`8`、`9` 各代表 5 bits，經 `batch_gzip` 後傳輸量與原始資料相同（18,750 → 約 18,820 bytes）。舊的 Base64URL 內容照常讀取；**較舊的程式無法讀取新內容，會明確報錯。**
 
 `content_zstd=true` 在每個固定原始切片內使用 zstd level 3，只有變小才保存壓縮結果。它減少 payload／傳輸 bytes；與 `batch_gzip` 合用後的最終節省依資料而異，**不會進一步減少請求數**。CMake 可選偵測 zstd；缺少時表單停用並忽略新上傳選項，日誌說明原因。下載已有 zstd 資料或續傳曾啟用 zstd 的任務需要支援 zstd 的建置；Windows 發布需附 `libzstd.dll`。
 
-content blob 的 name JSON 若壓縮則存 `"c":"zstd"`、`"r":原始切片 bytes`。缺少標記表示 Base64URL／未壓縮；description 一律使用 Base64URL。下載逐 blob 判斷，不依目前設定；驗證容量、原始長度與壓縮框架。壓縮格式需要新版程式下載，舊版不識別這些標記。
+content blob 的 name JSON 若壓縮則存 `"c":"zstd"`、`"r":原始切片 bytes`，缺少標記表示未壓縮；`"e":"62"` 表示上述新編碼（`"t"` 是放不進 description 的尾段），缺少表示 Base64URL。下載逐 blob 判斷，不依目前設定；驗證容量、原始長度與壓縮框架。壓縮格式需要新版程式下載，舊版不識別這些標記。
 
-離線測試：configure 加 `-DLGO_BUILD_CONTENT_TESTS=ON`，build 後執行 `ctest --test-dir <build> -R content-codec --output-on-failure`，確認 PATH 含執行時 DLL。測試涵蓋 0–200 bytes、18,750 bytes 完整切片、JSON 往返、舊格式、zstd 標記、raw fallback、無效資料，以及設定／任務紀錄持久化；可加 `-DCMAKE_DISABLE_FIND_PACKAGE_zstd=TRUE` 驗證無 zstd 建置。
+離線測試 `content-codec`（執行方式見「[離線測試與測速](#離線測試與測速)」）涵蓋 0–200 bytes、18,750 bytes 完整切片、JSON 往返、舊格式、zstd 標記、raw fallback、無效資料，以及設定／任務紀錄持久化；可加 `-DCMAKE_DISABLE_FIND_PACKAGE_zstd=TRUE` 驗證無 zstd 建置。
 
 實際使用前請以隨機檔、可壓縮檔、空檔與跨 chunk 大檔，分別測壓縮關／開；上傳、下載後以 `compare.exe` 逐位元組比對。另測中途暫停／重啟並切換設定後續傳，以及舊資料下載；本次沒有接觸 Google 或讀取憑證。
 
@@ -119,10 +122,10 @@ Set-Location "C:\path\to\runtime"
 
 每個空間各自保存登入狀態及 root；首次登入沒有 root 紀錄的空間時，才建立雲端根目錄。`root/<空間 ID>` 是同時包含 `account` 與 `id` 的 JSON；`account` 是 root blob 所在的服務帳戶 address。每個服務帳戶各有一份 `blob_queue/<address 的 SHA-256>`，多個空間關聯同一帳戶時共用該佇列，不混用其他帳戶的 ID。背景工作會為已登入空間的服務帳戶補充空白 blob。每個帳戶最多 64 個補充 batch 在途，每批 100 筆；每輪只送出 `min(64、可用名額、補足到至少 20,000 筆所需批數)`，所需批數先扣掉在途 batch 已涵蓋的 ID，剩餘缺口除以 100 後向上取整。例如佇列有 19,950 筆且沒有在途請求，只補一批 100 筆。最多只因整批取整而超出目標 99 筆。這是每輪及在途數量限制，不是每分鐘 64 批的限制。
 
-空間可關聯不同專案的多個服務帳戶。上傳配置先比較專案的累計負載，再比較該專案內各服務帳戶的負載，交錯使用專案及服務帳戶，避免先集中使用某一專案。每個 file blob 的最多 100 個 chunk blob 位於同一服務帳戶；每個 chunk blob 的最多 100 個 content blob 也位於同一服務帳戶。負載是累計的邏輯寫入估算，包含上傳配置與背景已排入補充的 blob 建立量（包括在途請求）；一個邏輯寫入對應目前 50 個 Drive quota units。同一筆工作的 HTTP 重試不重複增加此配置估算，這不代表 Google 對重試或所有失敗請求都不計 quota。分配仍先比較專案，再比較帳戶；沒有按分鐘衰減。這是盡量分攤寫入量的策略，不保證不會觸及 Google 的每使用者／每專案配額。
+空間可關聯不同專案的多個服務帳戶。上傳配置先比較專案的累計負載，再比較該專案內各服務帳戶的負載，交錯使用專案及服務帳戶，避免先集中使用某一專案。每個 file blob 的最多 100 個 chunk blob 位於同一服務帳戶；大檔案的 content blob 每 10 個換一個服務帳戶，2 MB 的檔案因此不必在同一個帳戶排隊，小檔案（187,500 bytes 以下）與舊資料則整組位於同一帳戶。負載是累計的邏輯寫入估算，包含上傳配置與背景已排入補充的 blob 建立量（包括在途請求）；一個邏輯寫入對應目前 50 個 Drive quota units。同一筆工作的 HTTP 重試不重複增加此配置估算，這不代表 Google 對重試或所有失敗請求都不計 quota。分配仍先比較專案，再比較帳戶；沒有按分鐘衰減。這是盡量分攤寫入量的策略，不保證不會觸及 Google 的每使用者／每專案配額。
 
 
-blob 索引均明確保存跨帳戶路由：file name 的 `parent_account` 指向父 folder main blob 帳戶、`next_account` 指向下一頁帳戶、`account` 指向本頁所有 chunk 的帳戶；chunk name 的 `parent_account` 指向父 file main blob 帳戶、`account` 指向其所有 content 的帳戶；content name 保存 `parent_account`。folder name 保存 `parent_account` 與 `next_account`，description 的每個 object 保存其 main blob 的 `account`。沒有 parent／next／children 的欄位值使用字串 `"null"`。
+blob 索引均明確保存跨帳戶路由：file name 的 `parent_account` 指向父 folder main blob 帳戶、`next_account` 指向下一頁帳戶、`account` 指向本頁所有 chunk 的帳戶；chunk name 的 `parent_account` 指向父 file main blob 帳戶、`account` 指向其所有 content 的帳戶，或是一個陣列，依序為每 10 個 content 的帳戶；content name 保存 `parent_account`。folder name 保存 `parent_account` 與 `next_account`，description 的每個 object 保存其 main blob 的 `account`。沒有 parent／next／children 的欄位值使用字串 `"null"`。
 
 ### 4. 上傳、瀏覽與下載
 
@@ -150,9 +153,13 @@ blob 索引均明確保存跨帳戶路由：file name 的 `parent_account` 指�
 
 ### 5. 設定與清除
 
-「設定」使用 lgo.GUI 表單，提供日誌資料夾、字型檔案、Google 使用者 OAuth 用戶端設定、root 紀錄資料夾（預設 `root`），網路失敗重試次數，以及「記錄 HTTP 狀態碼」、worker 數量、`batch_size` 與 `batch_request`／`batch_gzip` checkbox。次數可填非負整數或「無限」（檔案中以 `-1` 表示）；`0` 表示首次失敗即暫停，預設無限。按「取消」不套用，按「確定」驗證並在背景載入帳戶／根目錄，成功後寫入 CWD 的 `settings.json`。新設定立即生效，字型和日誌路徑也會更新；既有傳輸保留建立工作時的帳戶、根目錄與目的地，新操作使用新設定。每個帳戶的 blob 佇列獨立保存，避免混用 ID。表單支援 UTF-8 中文輸入、Backspace、Ctrl+A 全選及 Ctrl+V 貼上。服務帳戶 OAuth token 的連線／伺服器失敗也使用這個重試次數：N 表示首次請求後最多再重試 N 次，無限重試採用最長 30 秒的退避，每次嘗試重新簽署 JWT。成功套用設定後，所有帳戶正在進行的 token 重試也使用新上限；已達上限而失敗的工作仍須按「重試」。OAuth HTTP 4xx 拒絕及無效 token 回應仍立即回報；Google 使用者登入的協定嘗試與 Drive HTTP 401 刷新上限維持獨立。
+「設定」使用 lgo.GUI 表單，提供日誌資料夾、字型檔案、Google 使用者 OAuth 用戶端設定、root 紀錄資料夾（預設 `root`），網路失敗重試次數，以及「記錄 HTTP 狀態碼」、worker 數量下限、`batch_size` 與 `batch_request`／`batch_gzip`／`content_zstd`／「有其他網路時不走手機熱點」checkbox。次數可填非負整數或「無限」（檔案中以 `-1` 表示）；`0` 表示首次失敗即暫停，預設無限。按「取消」不套用，按「確定」驗證並在背景載入帳戶／根目錄，成功後寫入 CWD 的 `settings.json`。新設定立即生效，字型和日誌路徑也會更新；既有傳輸保留建立工作時的帳戶、根目錄與目的地，新操作使用新設定。每個帳戶的 blob 佇列獨立保存，避免混用 ID。表單支援 UTF-8 中文輸入、Backspace、Ctrl+A 全選及 Ctrl+V 貼上。服務帳戶 OAuth token 的連線／伺服器失敗也使用這個重試次數：N 表示首次請求後最多再重試 N 次，無限重試採用最長 30 秒的退避，每次嘗試重新簽署 JWT。成功套用設定後，所有帳戶正在進行的 token 重試也使用新上限；已達上限而失敗的工作仍須按「重試」。OAuth HTTP 4xx 拒絕及無效 token 回應仍立即回報；Google 使用者登入的協定嘗試與 Drive HTTP 401 刷新上限維持獨立。
 
 「記錄 HTTP 狀態碼」可輸入 `0,200,302,403,700` 等整數，不限制在 400–599，亦接受 0 與非標準號碼（數值須在 Windows `long` 的範圍 −2147483648～2147483647 內），以逗號或空白分隔；預設留空，表示停用。套用後立即影響所有帳戶與既有背景傳輸，並保存在 `settings.json` 的 `http_log_codes` 字串。符合的每次實際 HTTP 回應（含重試）會將 request／response 的標頭與完整 body 成對寫入目前日誌資料夾的 `.txt`；一般請求包含方法與 URL、程式設定的請求標頭及伺服器回應標頭。Google batch 即使外層為 200，仍逐一比對內層狀態碼，僅記錄符合的子請求與子回應，附上 batch URL、interface 與 Content-ID 供配對；外層狀態碼符合時另記錄整批，包含選取 200 時的成功 batch。憑證標頭（含 DPoP）、Cookie、已知 OAuth 權杖／assertion／PKCE verifier／私鑰欄位會以 `[REDACTED]` 遮蔽；其他 body 內容原樣保留，可能包含檔名與檔案資料，啟用期間日誌也可能大幅增加。一般請求、batch 子請求、連線錯誤與服務帳戶權杖更新錯誤，會在日誌中附上 `account=<服務帳戶 address>`；以該請求實際綁定的帳戶為準，不依目前畫面選取的空間或預設帳戶推測。錯誤摘要及其原因會一起寫入，避免並行錯誤交錯後無法辨識歸屬。服務帳戶 OAuth 重試次數耗盡時，最終錯誤會保留最後一次失敗的 HTTP 狀態，或 curl 錯誤碼與靜態說明；不包含 token 回應 body，方便區分伺服器與連線問題。留空並套用即可停止詳細記錄；原有錯誤摘要與帳戶標記持續保留。
+
+「有其他網路時不走手機熱點」（`avoid_phone_network`，預設開啟）：插著開啟個人熱點的手機時，Windows 會立刻改走手機網路，原有連線中斷，也會消耗行動數據。程式把連線固定在有線或 Wi-Fi 上，只有其他網路都連不到 Google 時才使用手機；使用 VPN 時不干預。底部狀態列會顯示目前使用的網路。
+
+上傳與下載引擎會自行調整並行：同時最多 512 個請求，每個帳戶從 16 個起依 Google 的回應增減，`worker_count` 只是下限；每個 batch 最多 10 筆，快結束時自動縮小。久未回應的請求會再送一次，先回來的算數，編號固定所以不會重複建立。
 
 `batch_request` 預設勾選，task 使用 batch 傳輸；取消勾選後，task 改用逐筆 HTTP 請求。worker 數量獨立設定為正整數，預設 64，保存為 `settings.json` 的 `worker_count`；切換 batch 模式不會改動此數值。上傳、下載、複製、搬移、刪除及清除都依 `batch_request` 切換請求格式；folder blob 維持逐筆。`blob_queue` 背景補充始終使用原本的 batch。設定保存在 `settings.json` 的布林欄位 `batch_request`。切換只影響後續派送；已派出的請求保留原模式、服務帳戶、重試及進度，直到完成。增加 worker 數量會開放新的傳輸名額；降低數量不取消超出的在途請求，使用數降到新限制以下後才補送。worker 數量限制 task 共用的前景傳輸槽，不改動 `blob_queue` 每個帳戶的 64 個背景補充名額。拆開的同一組 blob 仍保留原本帳戶配置，每個成功的逐筆請求都有檢查點；暫停／續傳不重送已確認完成的請求。F3 分頁顯示所有已建立的傳輸槽，重用最多 64 個文字元件並僅更新目前頁面，避免大量文字元件拖慢畫面。
 
@@ -193,7 +200,7 @@ blob 索引均明確保存跨帳戶路由：file name 的 `parent_account` 指�
 
 上傳及下載會同步保存既有的各層 progress、完成旗標、索引頁及 ID；各檔案／資料夾的排程快照保存在工作目錄內的 `.progress` 檔案，進度更新不重寫整個任務的 ID 分配與路由表。恢復時直接跳過完成的檔案、content 批次及索引頁，重建尚未完成的排程；已送出但尚未確認成功的請求會重新排程，亂序完成的結果也會保留，不把 begin 計數當成成功。成功回應快取只用於尚未保存完成旗標的請求及下載尚未依序寫入的內容，不再從頭重播所有完成請求。
 
-恢復下載會直接載入保存的檔案清單、索引、已寫入的位置及亂序收到的內容，保留磁碟上的完成前綴並截掉檢查點之後的尾端；已完成的部分不再下載或解碼，也不會再次刪除整個目的地。恢復上傳沿用原 blob ID，並檢查來源檔案大小、修改時間及資料夾清單；來源已改變時顯示失敗，需重新新增工作。工作紀錄直接採用目前格式，不偵測、轉換或相容舊版紀錄。發布目錄連結時會檢查項目 ID，避免閃退後重複加入。請保留原始來源、部分下載及服務帳戶的金鑰檔；`task` 必須和 `task.data/` 一併搬移或備份。
+恢復下載會直接載入保存的檔案清單、索引、已寫入的位置及亂序收到的內容，保留磁碟上的完成前綴並截掉檢查點之後的尾端；已完成的部分不再下載或解碼，也不會再次刪除整個目的地。恢復上傳沿用原 blob ID，並檢查來源檔案；已改變的檔案重新讀取，找不到或無法開啟的檔案不影響其他檔案，最後列出並可選擇重試或略過。本版可接續舊版建立的工作，但本版推進過的工作請用本版完成。發布目錄連結時會檢查項目 ID，避免閃退後重複加入。請保留原始來源、部分下載及服務帳戶的金鑰檔；`task` 必須和 `task.data/` 一併搬移或備份。
 
 工作目錄中的 `state` 只保存建立工作時的初始資料。後續欄位、ID 分配與路由變更，只將這次新增或變更的內容保存成依序編號的 `.record`，不再重寫累積的整份 `state`；恢復時依序套用紀錄。上傳準備逐一處理 entity，每個 entity 的來源資訊、帳戶、主 ID 及路由在同一筆紀錄中原子保存，不以 100 個 entity 分批。以來源資訊與 ID 的總位元組數計算，新增紀錄與佇列檔尾的總寫入量為線性，不隨既有工作紀錄大小倍增；目錄排序與記憶體索引查找另有其成本。準備完成後才派送該工作的上傳，其他工作可繼續傳輸；既有工作只在最後發布目錄連結時依序處理。準備中斷後，已保存的 ID 分配仍沿用，尚未分配的項目於下次啟動補齊；ID 佇列不足時仍須等待背景補充。
 
@@ -205,7 +212,8 @@ blob 索引均明確保存跨帳戶路由：file name 的 `parent_account` 指�
 - 啟動會檢查 Vulkan loader、必要的 instance／device extensions、圖形與呈現佇列、必要 features、SDR surface 格式及字型貼圖能力；GPU 不符條件時記錄具體原因，裝置初始化失敗時會嘗試其他合格 GPU。Debug 缺少 validation layer 或 debug-utils 時會略過可選診斷功能。使用 Vulkan 1.3，無須 `VK_KHR_get_surface_capabilities2`。
 - swapchain 過期或 suboptimal 會重建；surface 遺失會重建 surface 與 GPU 資源，保留傳輸工作，沿用上述重試上限。fence 與影像擷取每次最多等待 50 毫秒，逾時或尚無可用影像時返回事件迴圈。surface 格式變更時重建 pipeline；透明度模式依支援能力選擇，深度格式優先 D32，必要時退回 D16。
 - 不支援的資源尺寸、無適合記憶體類型、損壞的 SPIR-V 標頭及 Vulkan API 失敗會回報原因。無法恢復的錯誤會停止傳輸、保存未使用的佇列並顯示錯誤對話框；程式以非零狀態結束。尚未完成的傳輸會保留跨次啟動續傳的檢查點。validation 訊息只記錄，不會從驅動程式的 C callback 拋出例外。
-- 檔案內容使用 Base64URL 編碼，目前沒有實作檔案內容的端對端加密。
+- 檔案內容只做文字編碼，目前沒有實作檔案內容的端對端加密。
+- 內容以大量小物件的文字欄位保存，不是 Google Drive 一般的檔案上傳方式；帳戶可能因服務條款或用量被限制。**請勿只依靠這份備份而刪除原始檔案。**
 - 未完成的傳輸依最後保存的檢查點續傳；取消上傳時，未連結的 blob 可能留在雲端，目前不會自動清理。
 
 ## 從原始碼建置
@@ -289,6 +297,33 @@ cmake --build "$project_workspace/build/x64-win32-pe-mingw_Release" --parallel 4
 
 啟動時若沒有可用的 Vulkan 驅動或合格 GPU，程式會顯示標題為 `Storage` 的 Windows 錯誤訊息視窗，列出失敗原因及日誌位置，然後以非零狀態結束。這個「啟動失敗對話框」不需要 GPU 成功初始化，也會在讀取帳戶金鑰前處理圖形初始化失敗。
 
+### 離線測試與測速
+
+Configure 加上 `-DLGO_BUILD_CONTENT_TESTS=ON`，建置後執行 `ctest --test-dir <build> --output-on-failure`，PATH 需包含執行時 DLL。十個測試程式都只連線到本機的模擬服務，不需要 Google 帳戶：
+
+| 測試 | 內容 |
+| --- | --- |
+| `content-codec` | 內容編碼、壓縮、舊格式，以及設定與工作紀錄的保存 |
+| `network` | 辨認手機熱點與選擇網路 |
+| `stage1-fixes`、`stage2-pipeline`、`stage3-single-write` | 重試、限流、授權、建立服務帳戶、回應遺失後的核對 |
+| `stage4-throughput`、`stage6-bottleneck` | 併發、記憶體視窗、磁碟寫入次數、重送上限與物件總數 |
+| `stage5-ux-telemetry` | 進度、速度與狀態文字 |
+| `stage7-journal-gc` | 工作紀錄的清理與續傳 |
+| `transfer-engine` | 上傳與下載引擎：分散帳戶、重送、續傳、來源異動、資料夾、不覆寫其他物件 |
+
+`bench-pipeline` 走與主程式相同的上傳、下載程式碼，`tests/bench/run_bench.py` 會產生樣本、啟動本機模擬服務（`mock_google_h2.mjs`，需要 Node.js）、上傳、下載並逐位元組比對；`--crash upload=3,download=2` 另外驗證中途強制結束後的續傳：
+
+```bash
+python tests/bench/run_bench.py --exe <build>/storage/kernel/bench-pipeline.exe --work <暫存目錄> \
+    --path <執行時 DLL 目錄> --src big --client workers=128,batch=100
+```
+
+加上 `--live <安裝目錄>/key --ca <憑證檔>` 會改用真實的 Google 帳戶測量：程式建立一個獨立的測試資料夾，不碰既有資料，**也不會刪除測試建立的物件**。
+
+執行時，程式從工作目錄的 `certs/ca-bundle.crt` 讀取 CA 憑證；沒有這個檔案時使用 libcurl 的預設值。
+
+### 圖形介面與舊場景測試
+
 GPU 裝置遺失、Vulkan 錯誤與資料夾下載回歸測試可在完成建置與安裝後，從原始碼目錄執行：
 
 ```bash
@@ -332,6 +367,8 @@ GUI 命名回歸測試也包含於 GPU 測試程式，檢查自動名稱、複�
 `python3 tests/run_spaces_gui.py` 使用 `xdotool` 實際點擊正式程式入口的空間選單與名稱／確認視窗，驗證空間、使用者照片與 email、專案 ID／狀態篩選、具名建立專案（首次不先查詢、POST 403 失敗、GET 403 後沿用同一 ID 重試，操作查詢 503 後跨程序續接、搜尋索引延遲期間立即顯示與重啟保存、目前名稱／有效狀態／權限檢查，以及索引更新後不重複列出）、服務帳戶名稱驗證、只列程式建立的帳戶、關聯、登入／登出及重啟保存；兩種移除都檢查錯誤確認文字、取消與正確確認，並驗證移除不刪除 Cloud 資源或私鑰。也開啟並取消清除警告；另外驗證設定取消／套用後不彈出空間選單，同一次執行在套用設定與空間操作後沿用日誌，變更日誌資料夾保留檔名並可切回原檔接續。OAuth 協定沿用本機 PKCE／DPoP／nonce 模擬服務，僅在測試副本替換 Wine 尚不支援的 Windows CNG KSP。原生 Windows KSP 與真實 Google 授權仍需在 Windows 上驗證。這兩組測試只使用一次性設定、金鑰與佇列，不讀正式憑證或呼叫 Google。
 
 舊的 `run_oauth_login.py`、`run_task_lifecycle.py`、`run_gui_settings.py` 與 `run_directory_operations.py` 場景仍保留作為歷史回歸資料；其單帳戶設定與舊 blob fixture 不適用新的空間格式，目前以以上兩組測試驗證空間功能。
+
+`run_batch_mode.py`、`run_spaces.py` 與 `run_checkpoint_recovery.py` 依舊的逐步流程撰寫，尚未改成新的傳輸引擎；其中的批次大小、派送上限與進度檔檢查不再適用，續傳、記憶體與資料完整性改由 `transfer-engine`、`stage6-bottleneck` 與 `stage7-journal-gc` 驗證。
 
 `python3 tests/run_text_scroll.py` 不使用帳戶或網路，以實際滑鼠操作水平捲軸，驗證原生橫向滾輪、左右 Shift＋滾輪、平滑位移及停止位置、拖曳捕捉與放開、軌道點擊、縮放、延後載入文字、字型重載及隱藏後的事件清理；並檢查 Vulkan 截圖，確認中文字不超出裁切區、黑色滑塊與其餘軌道的預設／自訂雙色，以及文字按鈕變色時滑塊顏色不變。
 
