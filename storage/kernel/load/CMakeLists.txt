@@ -9,6 +9,7 @@ target_sources(
     PRIVATE
         .cpp
         directory.cpp
+        disk.cpp
         space.cpp
         progress.cpp
         preparation.cpp

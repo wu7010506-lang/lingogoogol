@@ -67,7 +67,7 @@ export
 	// Encode a create request once, off the GUI and network threads, for any batch
 	// sent by an account that uses the given space.
 	auto blob_create_part(const std::string& id, const std::string& name, const std::string& content,
-		bool appdata, bool (*equivalent)(std::string_view response, std::string_view request) = nullptr)
+		bool appdata, blob_compare_t compare = nullptr)
 		-> std::shared_ptr<const google_batch_part_t>;
 
 	auto blob_update(google_easy_t& easy, blob_opt_t blob) -> void;

@@ -495,10 +495,7 @@ auto message_loop(lgo::engine_t* engine, GUI_persistent_t* persistent, curl_mult
         {
             if (load_state->m_upload_prefetch)
                 load_state->m_upload_prefetch->cancel_owner(task->m_control);
-            const auto download{std::dynamic_pointer_cast<download_task_t>(task)};
-            if ((!download || download->m_error.empty()) && task->m_progress_text)
-                task->m_progress_text->set_text(
-                    "網路失敗：" + task->m_label + "（" + task->m_control->reason() + "）", false);
+            if (task->m_progress_text) task->m_progress_text->set_text(task_failure_text(*task), false);
         }
         else if (task->m_control->user_paused)
         {
@@ -521,6 +518,8 @@ auto message_loop(lgo::engine_t* engine, GUI_persistent_t* persistent, curl_mult
         visible(task->m_pause_button, !directory && !cancelled && !failed && !paused);
         visible(task->m_resume_button, !directory && !cancelled && !failed && paused);
         visible(task->m_cancel_button, !directory && !cancelled && (failed || paused));
+        const auto upload{std::dynamic_pointer_cast<upload_task_t>(task)};
+        visible(task->m_skip_button, upload && !cancelled && failed && upload_can_skip(*upload));
         visible(task->m_action_separator, !directory && !cancelled && (failed || paused));
     }
 
@@ -732,10 +731,7 @@ namespace
             text = "失敗：" + task->m_label;
         else if (task->m_control->paused)
         {
-            const auto download{std::dynamic_pointer_cast<download_task_t>(task)};
-            text = download && !download->m_error.empty()
-                ? "下載失敗：" + download->m_name + "（" + download->m_error + "）"
-                : "網路失敗：" + task->m_label + "（" + task->m_control->reason() + "）";
+            text = task_failure_text(*task);
         }
         else if (task->m_control->user_paused)
             text = "已暫停：" + task->m_paused_text;
@@ -809,6 +805,15 @@ namespace
             },
             "取消", lgo::std_white, lgo::size_1D{32});
         task->m_cancel_button->hide();
+        task->m_skip_button = actions->add_object_shared<progress_button_t>(
+            storage_content_depth,
+            [weak]
+            {
+                if (auto task{std::dynamic_pointer_cast<upload_task_t>(weak.lock())})
+                    skip_problems(task);
+            },
+            "略過", lgo::std_white, lgo::size_1D{32});
+        task->m_skip_button->hide();
         task->m_confirm_button = actions->add_object_ghost_shared<progress_button_t>(
             storage_content_depth, [weak]
             {
@@ -989,6 +994,7 @@ auto begin_upload_batch(load_state_t* state, std::shared_ptr<storage_session_t> 
         task->wait_allocations();
         task->reset_scheduler_state();
         task->m_entity_arr.clear();
+        task->m_problems.clear();
         task->m_top_level_indices.clear();
         task->m_size = 0;
         task->m_progress = 0;
@@ -1013,6 +1019,7 @@ auto retry_task(const std::shared_ptr<load_task_t>& task) -> void
 {
     if (const auto download{std::dynamic_pointer_cast<download_task_t>(task)})
         download_retry_files(*download);
+    task->m_error.clear();
     task->pause(false);
     if (task->m_session)
     {
@@ -1028,6 +1035,12 @@ auto retry_task(const std::shared_ptr<load_task_t>& task) -> void
         if (task->m_state) schedule_preparation(*task->m_state, task);
         else task->m_retry_prepare();
     }
+}
+
+auto skip_problems(const std::shared_ptr<upload_task_t>& task) -> void
+{
+    for (const auto& problem : task->m_problems) task->m_skip.insert(problem.path);
+    retry_task(task);
 }
 
 auto begin_task(load_state_t* state, std::shared_ptr<storage_session_t> session, std::string kind,
@@ -1099,6 +1112,7 @@ auto begin_task(load_state_t* state, std::shared_ptr<storage_session_t> session,
             task->wait_allocations();
             task->reset_scheduler_state();
             task->m_entity_arr.clear();
+            task->m_problems.clear();
             task->m_size = 0;
             task->m_progress = 0;
             task->m_prepared =

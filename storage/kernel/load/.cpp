@@ -72,6 +72,23 @@ auto download_progress_show(download_task_t& task) -> void
     task_progress(task, task.m_progress, task.m_size, task.m_name + task.m_note);
 }
 
+auto task_failure_text(const load_task_t& task) -> std::string
+{
+    if (task.m_error.empty()) return "網路失敗：" + task.m_label + "（" + task.m_control->reason() + "）";
+    if (const auto* download = dynamic_cast<const download_task_t*>(&task))
+        return "下載失敗：" + download->m_name + "（" + task.m_error + "）";
+    return "未完成：" + task.m_label + "（" + task.m_error + "）";
+}
+
+auto upload_can_skip(const upload_task_t& task) -> bool
+{
+    if (task.m_problems.empty() || task.m_entity_arr.empty()) return false;
+    // Without any of the selected files nothing would be left to upload.
+    const auto roots = task.m_is_batch ? task.m_batch_paths : std::vector{task.m_entity_arr.front()->m_path_local};
+    return std::ranges::any_of(roots, [&](const auto& root)
+        { return !task.m_skip.contains(root) && !std::ranges::contains(task.m_problems, root, &upload_problem_t::path); });
+}
+
 auto transfer_slots(const storage_session_t* session, const storage_settings_t& settings) -> std::size_t
 {
     constexpr std::size_t per_account{16}, connections_limit{512};
@@ -234,7 +251,7 @@ auto download_fail(download_task_t& task, const std::exception& error) -> void
     const bool recoverable_io{ dynamic_cast<const download_io_error_t*>(&error) != nullptr };
     lgo::log_file("Download failed: recoverable=" + std::string{recoverable_io ? "1" : "0"} +
                   " files_remaining=" + std::to_string(task.m_files_remaining) + "\n");
-    const auto text{"下載失敗：" + task.m_name + "（" + task.m_error + "）"};
+    const auto text{task_failure_text(task)};
     if (task.m_preparation_failed)
     {
         if (task.m_progress_text) task.m_progress_text->set_text(text, false);
@@ -791,7 +808,8 @@ auto transfer_begin(load_state_t* state, curl_multi_worker_t& multi, curl_easy_t
                     {
                         state->m_on_upload_linked(upload_task_ptr->m_pos.m_main_id);
                     }
-                    finish_task(*upload_task_ptr, task_result_t::completed, "已完成：上傳 " + upload_task_ptr->m_name);
+                    finish_task(*upload_task_ptr, task_result_t::completed, "已完成：上傳 " + upload_task_ptr->m_name +
+                        (upload_task_ptr->m_skipped ? std::format("（略過 {} 個項目）", upload_task_ptr->m_skipped) : ""));
                     return false;
                 }
                 continue;
@@ -810,6 +828,7 @@ auto transfer_begin(load_state_t* state, curl_multi_worker_t& multi, curl_easy_t
                 catch (const std::exception& error)
                 {
                     upload_task_ptr->m_preparation_failed = true;
+                    upload_task_ptr->m_error = error.what();
                     upload_task_ptr->m_control->fail(error.what());
                     continue;
                 }
@@ -817,7 +836,8 @@ auto transfer_begin(load_state_t* state, curl_multi_worker_t& multi, curl_easy_t
                 // 0B/size now, before waiting for the first successful chunk.
                 task_progress(*upload_task_ptr, upload_task_ptr->m_progress,
                               upload_task_ptr->m_size, upload_task_ptr->m_name);
-                if (upload_task_ptr->m_end_progress==upload_task_ptr->m_entity_arr.end())
+                if (upload_task_ptr->m_end_progress==upload_task_ptr->m_entity_arr.end() &&
+                    upload_task_ptr->m_problems.empty())
                 {
                     upload_complete(upload_task_ptr->m_entity_arr.front().get());
                     continue;

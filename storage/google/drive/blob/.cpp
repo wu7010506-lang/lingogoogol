@@ -65,7 +65,7 @@ namespace
 }
 
 auto blob_create_part(const std::string& id, const std::string& name, const std::string& content,
-                      bool appdata, bool (*equivalent)(std::string_view, std::string_view))
+                      bool appdata, blob_compare_t compare)
     -> std::shared_ptr<const google_batch_part_t>
 {
     auto verify = create_verify(id, appdata ? "appDataFolder" : "drive", name, content, true);
@@ -87,7 +87,7 @@ auto blob_create_part(const std::string& id, const std::string& name, const std:
     request.query_set("fields", "id");
     request.header_set("Content-Type", "application/json; charset=UTF-8");
     request.body_set(std::move(body));
-    return google_batch_t::part_make(std::move(request), std::move(verify), equivalent);
+    return google_batch_t::part_make(std::move(request), std::move(verify), compare);
 }
 
 auto blob_upload(google_easy_t& easy, std::string name, std::string content) -> void

@@ -56,8 +56,9 @@ namespace
         std::mutex mutex;
         std::map<std::string, blob_t> blobs;
         std::set<std::string> missing;           // answered with 404
+        std::string creating;                    // refuse blobs whose name contains this
         std::set<std::string> seen;              // IDs that were read
-        std::atomic_size_t reads{}, creates{}, conflicts{};
+        std::atomic_size_t reads{}, creates{}, conflicts{}, updates{};
         std::atomic_int delay_ms{};              // of every request
         std::atomic_uint64_t next_id{1};
 
@@ -209,6 +210,8 @@ namespace
             {
                 const auto blob = json::parse(body);
                 const auto id = blob.at("id").get<std::string>();
+                if (!creating.empty() && blob.at("name").get_ref<const std::string&>().contains(creating))
+                    return failure(500, "backendError");
                 if (blobs.contains(id)) { ++conflicts; return failure(409, "fileIdInUse"); }
                 ++creates;
                 blobs[id] = {account, blob.at("name"), blob.at("description"), blob.value("appProperties", json::object())};
@@ -229,6 +232,8 @@ namespace
                 const auto change = json::parse(body);
                 blob.name = change.value("name", blob.name);
                 blob.description = change.value("description", blob.description);
+                blob.app.update(change.value("appProperties", json::object()));
+                ++updates;
             }
             else check(method == "GET", "Unexpected request.");
             return {200, json{{"id", id}, {"name", blob.name}, {"description", blob.description},
@@ -337,6 +342,7 @@ namespace
             state->m_settings.batch_request = true;
             state->m_settings.batch_size = 100;
             state->m_settings.network_retries = -1;
+            state->m_settings.content_zstd = true;
             state->m_request_slots = slots;
         }
         ~client_t()
@@ -363,11 +369,21 @@ namespace
                        lgo::path_utf8(source), "root");
             return std::dynamic_pointer_cast<upload_task_t>(state->m_task_list.back());
         }
-        auto restore() -> std::shared_ptr<load_task_t>
+        // An upload that an older version of the program has begun.
+        auto upload_old(const fs::path& source) -> std::shared_ptr<upload_task_t>
+        {
+            state->m_upload_engine.reset();
+            auto journal = task_journal_t::create({{"kind", "upload-folder"}, {"path", lgo::path_utf8(source)}, {"pos", "root"},
+                {"routing", session->routing()}, {"write_mode", "generated_post"}, {"content_zstd", true}});
+            begin_task(state.get(), session, "upload-folder", lgo::path_utf8(source), "root", journal);
+            return std::dynamic_pointer_cast<upload_task_t>(state->m_task_list.back());
+        }
+        template <typename task_t = load_task_t>
+        auto restore() -> std::shared_ptr<task_t>
         {
             restore_tasks(state.get(), [&](const json&) { return session; });
             check(state->m_task_list.size() == 1, "Expected one saved task.");
-            return state->m_task_list.back();
+            return std::dynamic_pointer_cast<task_t>(state->m_task_list.back());
         }
         auto frame() -> void
         {
@@ -402,7 +418,8 @@ namespace
         auto fail(load_task_t& task) -> std::string
         {
             until([&] { return task.m_result != task_result_t::active || task.m_control->paused.load(); }, "failure");
-            check(task.m_result == task_result_t::active && task.m_control->paused, "The task should wait for the user.");
+            check(task.m_result == task_result_t::active && task.m_control->paused,
+                  std::format("The task should wait for the user, but its result is {}.", static_cast<int>(task.m_result)));
             return task.m_control->reason();
         }
     };
@@ -433,13 +450,13 @@ namespace
         for (auto& c : result) c = static_cast<char>(random());
         return result;
     }
-    auto write(const fs::path& path, std::string_view data) -> void
-    {
-        fs::create_directories(path.parent_path());
-        std::ofstream{path, std::ios::binary}.write(data.data(), static_cast<std::streamsize>(data.size()));
-    }
     // Also for paths that are longer than Windows usually accepts.
     auto unlimited(fs::path path) -> fs::path { return L"\\\\?\\" + path.make_preferred().wstring(); }
+    auto write(const fs::path& path, std::string_view data) -> void
+    {
+        fs::create_directories(unlimited(path.parent_path()));
+        std::ofstream{unlimited(path), std::ios::binary}.write(data.data(), static_cast<std::streamsize>(data.size()));
+    }
     auto read(const fs::path& path) -> std::string
     {
         std::ifstream file{unlimited(path), std::ios::binary};
@@ -449,8 +466,9 @@ namespace
     auto files_in(const fs::path& root) -> std::set<std::string>
     {
         std::set<std::string> result;
-        for (const auto& entry : fs::recursive_directory_iterator{root})
-            if (!entry.is_directory()) result.insert(lgo::path_generic_utf8(fs::relative(entry.path(), root)));
+        const auto base = unlimited(root);
+        for (const auto& entry : fs::recursive_directory_iterator{base})
+            if (!entry.is_directory()) result.insert(lgo::path_generic_utf8(entry.path().lexically_relative(base)));
         return result;
     }
     auto parts_in(const fs::path& root) -> std::size_t
@@ -463,6 +481,21 @@ namespace
         auto result = path;
         result += "." + storage_digest(entry.at("id").get<std::string>()).substr(0, 8) + ".part";
         return result;
+    }
+
+    // Downloads what the last upload has linked into the root and compares it.
+    auto check_copy(client_t& client, drive_t& drive, const std::map<std::string, std::string>& expected) -> void
+    {
+        const auto root = json::parse(drive.blobs.at("root").description);
+        check(!root.empty(), "Nothing was linked.");
+        const auto copy = fs::current_path() / "copy";
+        client.finish(*client.download(root.back(), copy));
+        std::set<std::string> names;
+        for (const auto& [name, data] : expected) names.insert(name);
+        check(files_in(copy) == names, "The uploaded folder has other files.");
+        for (const auto& [name, data] : expected)
+            check(read(copy / lgo::utf8_path(name)) == data, "Wrong content in the uploaded folder: " + name);
+        fs::remove_all(unlimited(copy));
     }
 
     auto test_names() -> void
@@ -691,6 +724,165 @@ namespace
         }
         std::println("PASS: upload and download continue after a restart");
     }
+
+    // Another program that does not let anybody else read its file.
+    struct lock_t
+    {
+        HANDLE handle;
+        explicit lock_t(const fs::path& path)
+        : handle{CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr)}
+        { check(handle != INVALID_HANDLE_VALUE, "Cannot lock a file."); }
+        ~lock_t() { CloseHandle(handle); }
+    };
+
+    auto test_upload_problems() -> void
+    {
+        directory_t directory{"problems"};
+        drive_t drive;
+        client_t client{drive};
+        const auto source = directory.path / "src";
+        std::map<std::string, std::string> expected;
+        for (unsigned i{}; i < 60; ++i)
+            expected[std::format("{}f{:02}.bin", i % 3 ? "" : "sub/", i)] = bytes(1 + i * 700, i);
+        expected["big.bin"] = bytes(230 * span + 5, 99);
+        // Longer than Windows usually accepts.
+        const std::string level(100, 'd');
+        expected[level + "/" + level + "/" + level + "/deep.txt"] = "deep";
+        for (const auto& [name, data] : expected) write(source / lgo::utf8_path(name), data);
+
+        // One locked file does not stop the others.
+        auto lock = std::make_unique<lock_t>(source / "f01.bin");
+        auto task = client.upload(source);
+        auto reason = client.fail(*task);
+        check(reason.starts_with("1 個項目無法上傳") && reason.contains("f01.bin（正被其他程式使用）"), "Unexpected text: " + reason);
+        check(task_failure_text(*task) == "未完成：上傳：" + lgo::path_utf8(source) + "（" + reason + "）", "Unexpected row.");
+        check(upload_can_skip(*task), "The file cannot be left out.");
+        check(task->m_progress == task->m_size - expected["f01.bin"].size(), "Something else is missing.");
+        check(json::parse(drive.blobs.at("root").description).empty(), "An incomplete folder was linked.");
+        lock.reset();
+        auto creates = drive.creates.load();
+        retry_task(task);
+        client.finish(*task);
+        check(drive.creates - creates < 10, "The second attempt sent more than what was missing.");
+        check_copy(client, drive, expected);
+
+        // A file that changes meanwhile is uploaded again without asking. One that has been deleted is the user's decision.
+        task = client.upload(source);
+        task->m_prepared.wait();
+        write(source / "f02.bin", expected["f02.bin"] = bytes(5000, 1000));
+        fs::remove(source / "f04.bin");
+        expected.erase("f04.bin");
+        reason = client.fail(*task);
+        check(reason.starts_with("1 個項目無法上傳") && reason.contains("f04.bin（找不到檔案）"), "Unexpected text: " + reason);
+        skip_problems(task);
+        client.finish(*task);
+        check(task->m_skipped == 1, "The number of skipped files is wrong.");
+        check_copy(client, drive, expected);
+
+        // Without its disk the whole task waits.
+        task = client.upload(source);
+        task->m_prepared.wait();
+        fs::rename(source, directory.path / "unplugged");
+        reason = client.fail(*task);
+        check(reason.starts_with("無法讀取 " + lgo::path_utf8(source)), "Unexpected text: " + reason);
+        check(!upload_can_skip(*task), "All files would be left out.");
+        fs::rename(directory.path / "unplugged", source);
+        retry_task(task);
+        client.finish(*task);
+        check_copy(client, drive, expected);
+
+        // There is nothing left without the only file.
+        lock = std::make_unique<lock_t>(source / "f05.bin");
+        task = client.upload(source / "f05.bin");
+        reason = client.fail(*task);
+        check(reason.contains("正被其他程式使用") && !upload_can_skip(*task), "Unexpected text: " + reason);
+        lock.reset();
+        retry_task(task);
+        client.finish(*task);
+        std::println("PASS: files that are locked, changed or deleted do not stop an upload");
+    }
+
+    // `old` continues an upload that an older version of the program has begun.
+    auto test_upload_changed(bool old) -> void
+    {
+        directory_t directory{"changed"};
+        drive_t drive;
+        const auto source = directory.path / "src";
+        std::map<std::string, std::string> expected;
+        for (unsigned i{}; i < 40; ++i)
+            expected[std::format("{}f{:02}.bin", i % 3 ? "" : "sub/", i)] = bytes(1 + i * 700, i);
+        // Only these can be compressed, which the server can see.
+        for (const auto* name : {"late1.bin", "late2.bin", "late3.bin", "sub/late4.bin"})
+            expected[name] = std::string(3 * span + 1, static_cast<char>('a' + expected.size() % 26));
+        for (const auto& [name, data] : expected) write(source / lgo::utf8_path(name), data);
+        const auto exists = [&](std::string_view name)
+        {
+            std::lock_guard lock{drive.mutex};
+            return std::ranges::any_of(drive.blobs, [&](const auto& entry)
+                { return json::parse(entry.second.name).value("name", "") == name; });
+        };
+        std::vector<fs::path> finished;
+        {
+            // Four files remain unfinished, while both folders exist already.
+            drive.creating = "zstd";
+            client_t client{drive};
+            const auto task = old ? client.upload_old(source) : client.upload(source);
+            const auto count = [&]
+            {
+                finished.clear();
+                for (const auto& entity : task->m_entity_arr)
+                    if (entity->m_type == "file" && upload_finished(*entity)) finished.push_back(lgo::utf8_path(entity->m_path_local));
+                return finished.size();
+            };
+            client.until([&] { return exists("src") && exists("sub") && count() > 10; }, "first session");
+            for (const auto until = clock_type::now() + 700ms; clock_type::now() < until;) client.frame();
+            count();
+            check(task->m_result == task_result_t::active && finished.size() <= 40, "The first session should not end.");
+        }
+        drive.creating.clear();
+        write(source / "late1.bin", expected["late1.bin"] = bytes(7 * span, 500));
+        write(source / "sub/late4.bin", expected["sub/late4.bin"] = bytes(span, 501));
+        fs::remove(source / "late2.bin");
+        expected.erase("late2.bin");
+        fs::remove(finished[0]);
+        write(finished[1], "changed after it was uploaded");
+        write(source / "new.bin", "not part of this upload");
+        {
+            client_t client{drive};
+            const auto task = client.restore<upload_task_t>();
+            const auto reason = client.fail(*task);
+            check(reason.starts_with("1 個項目無法上傳") && reason.contains("late2.bin（找不到檔案）"), "Unexpected text: " + reason);
+            skip_problems(task);
+            client.finish(*task);
+            check(drive.updates >= 3, std::format("The folders were not written again: {} updates, {} conflicts.",
+                drive.updates.load(), drive.conflicts.load()));
+            check_copy(client, drive, expected);
+        }
+        std::println("PASS: an upload{} goes on although its files have changed", old ? " of an older version" : "");
+    }
+
+    auto test_foreign() -> void
+    {
+        directory_t directory{"foreign"};
+        drive_t drive;
+        client_t client{drive};
+        write(directory.path / "file.bin", "data");
+        const auto task = client.upload(directory.path / "file.bin");
+        task->m_prepared.wait();
+        const auto& id = static_cast<const upload_file_t&>(*task->m_entity_arr.front()).m_main_id;
+        const auto owner = client.session->owner(id);
+        const drive_t::blob_t other{owner, json{{"name", "file.bin"}, {"parent", "elsewhere"}}.dump(), "[]", json::object()};
+        {
+            std::lock_guard lock{drive.mutex};
+            drive.blobs[id] = other;
+        }
+        client.fail(*task);
+        retry_task(task);
+        client.fail(*task);
+        check(drive.blobs.at(id).name == other.name && drive.blobs.at(id).description == "[]",
+              "A blob of somebody else was overwritten.");
+        std::println("PASS: a blob that belongs to something else is never overwritten");
+    }
 }
 
 int main(int argc, char** argv)
@@ -703,7 +895,9 @@ int main(int argc, char** argv)
         curl_global_init(CURL_GLOBAL_DEFAULT);
         const std::map<std::string, void (*)()> tests{
             {"names", test_names}, {"missing", test_missing}, {"refused", test_refused}, {"space", test_space},
-            {"pause", test_pause_cancel}, {"restart", test_restart}};
+            {"pause", test_pause_cancel}, {"restart", test_restart}, {"problems", test_upload_problems},
+            {"changed", [] { test_upload_changed(false); }}, {"older", [] { test_upload_changed(true); }},
+            {"foreign", test_foreign}};
         for (const auto& [name, run] : tests)
             if (argc < 2 || name == argv[1]) run();
         std::println("ALL TRANSFER ENGINE TESTS PASSED.");

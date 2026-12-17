@@ -864,17 +864,19 @@ auto task_journal_t::apply(journal_change_t change) -> void
 {
     std::unique_lock lock{m_mutex};
     if (m_finished) throw std::runtime_error{"Task cancelled."};
+    // Deferred changes are older, so they must not replace what this call sets.
+    drain_inbox_locked();
     // Only values that this call introduces are taken back if it cannot be saved.
-    std::vector<std::pair<std::string, std::optional<nlohmann::json>>> fields;
-    std::vector<std::string> allocations;
+    std::vector<std::pair<std::string, std::optional<nlohmann::json>>> fields, allocations;
     for (const auto& [key, value] : change.fields)
     {
         const auto found = m_data.find(key);
         if (found == m_data.end()) fields.emplace_back(key, std::nullopt);
         else if (*found != value) fields.emplace_back(key, *found);
     }
+    const auto* known = section_find(m_data, "allocations");
     for (const auto& [key, ids] : change.allocations)
-        if (!m_data.contains("allocations") || !m_data.at("allocations").contains(key)) allocations.push_back(key);
+        allocations.emplace_back(key, known && known->contains(key) ? std::optional{known->at(key)} : std::nullopt);
     merge_locked(std::move(change));
     if (!has_pending_locked()) return;
     try { save(lock); }
@@ -887,9 +889,14 @@ auto task_journal_t::apply(journal_change_t change) -> void
             if (previous) m_data[key] = std::move(*previous);
             else m_data.erase(key);
         }
-        for (auto* root : {&m_data, &m_pending})
-            if (auto* section = section_find(*root, "allocations"))
-                for (const auto& key : allocations) section->erase(key);
+        if (auto* pending = section_find(m_pending, "allocations"))
+            for (const auto& [key, previous] : allocations) pending->erase(key);
+        if (auto* section = section_find(m_data, "allocations"))
+            for (auto& [key, previous] : allocations)
+            {
+                if (previous) (*section)[key] = std::move(*previous);
+                else section->erase(key);
+            }
         throw;
     }
 }

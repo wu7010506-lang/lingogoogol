@@ -9,7 +9,9 @@ export
     {
         none,
         precheck_get,
-        conflict_get
+        conflict_get,
+        // Overwrites an earlier version of the blob. Only batches do this.
+        replace
     };
 
     auto google_api_error_reason(std::string_view body) -> std::string;

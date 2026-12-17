@@ -459,6 +459,8 @@ export
         bool m_prep_queued{};
         bool m_has_row{};
         std::function<void()> m_retry_prepare;
+        // Why the task waits for the user, unless the network is the reason.
+        std::string m_error;
         auto pause(bool value) -> void
         {
             const bool changed{value != m_control->user_paused.load()};
@@ -487,6 +489,7 @@ export
         std::shared_ptr<progress_button_t> m_resume_button;
         std::shared_ptr<progress_button_t> m_retry_button;
         std::shared_ptr<progress_button_t> m_cancel_button;
+        std::shared_ptr<progress_button_t> m_skip_button;
         std::shared_ptr<lgo::std_liney_t> m_action_separator;
         load_state_t* m_state{};
         std::list<std::shared_ptr<load_task_t>>::iterator m_self_i{};
@@ -534,6 +537,8 @@ export
         std::string m_next_id{};
         //The total size in bytes of the file.
         std::uint64_t m_size{};
+        //Together with the size, this tells whether the file is still the same. Zero if unknown.
+        std::int64_t m_write_time{};
         //The total size in bytes that is covered by chunks that began loading.
         std::uint64_t m_chunk_cover_progress{ 0 };
         //The total number of chunks that began linking to a file blob.
@@ -590,6 +595,13 @@ export
         std::string error;
     };
 
+    // A file or folder that cannot be uploaded for now.
+    struct upload_problem_t
+    {
+        std::string path, reason;
+        bool missing{};
+    };
+
     //`upload_task_t` has `upload_folder_t` as a member, so it must be defined after `upload_folder_t`.
     struct upload_task_t: public load_task_t
     {
@@ -628,6 +640,13 @@ export
         std::vector<std::future<void>> m_alloc_futures;
         // State inside the upload engine, which replaces the scheduler above.
         std::shared_ptr<upload_run_t> m_run;
+        // One bad file does not stop the others. These remain for the user to decide.
+        std::vector<upload_problem_t> m_problems;
+        // Paths that the user wants to leave out. The next preparation records them.
+        std::set<std::string> m_skip;
+        std::size_t m_skipped{};
+        // Problems are tried once more at the end before the user is asked.
+        bool m_tried_again{};
 
         auto has_pending_allocations() const -> bool
         {
@@ -791,7 +810,6 @@ export
         std::string m_note;
         std::shared_ptr<download_run_t> m_run;
         // Failed tasks remain visible; outstanding responses are drained without writes.
-        std::string m_error{};
         bool m_io_paused{};
         std::deque<std::pair<std::unique_ptr<curl_easy_t>,
                              std::function<void(std::unique_ptr<curl_easy_t>&)>>> m_deferred_callbacks{};
@@ -805,6 +823,39 @@ export
         std::size_t m_files_remaining{};
         //The first file that can send more requests.
         std::vector<download_file_t>::iterator m_idle_first{};
+    };
+
+    // Local disk
+    // For Windows functions: lifts their limit of about 260 characters.
+    auto native_path(const std::filesystem::path& path) -> std::wstring;
+    auto system_message(unsigned long code) -> std::string;
+    struct disk_entry_t
+    {
+        bool reparse{}, directory{};
+        std::uint64_t size{};
+        std::int64_t write_time{};
+    };
+    auto disk_entry(const std::filesystem::path& path) -> std::expected<disk_entry_t, unsigned long>;
+    // Sorted names of everything in a folder.
+    auto disk_list(const std::filesystem::path& path)
+        -> std::expected<std::vector<std::filesystem::path>, unsigned long>;
+    inline constexpr unsigned long source_changed{0x20000001};  // not used by Windows
+    struct source_error_t : std::runtime_error
+    {
+        unsigned long code{};
+        explicit source_error_t(unsigned long error);
+        auto missing() const -> bool;
+    };
+    // A file that is being uploaded. Other programs may go on using it.
+    class source_file_t
+    {
+        void* m_handle{};
+      public:
+        explicit source_file_t(const std::filesystem::path& path);
+        source_file_t(const source_file_t&) = delete;
+        ~source_file_t();
+        auto entry() const -> disk_entry_t;
+        auto read(std::uint64_t offset, std::size_t size) const -> std::string;
     };
 
     auto finish_task(load_task_t& task, task_result_t result, std::string text) -> void;
@@ -973,6 +1024,8 @@ export
     auto acquire_download_destination(load_state_t& state, const std::string& path_utf8,
                                     const std::shared_ptr<load_task_t>& owner) -> std::optional<std::string>;
     auto release_download_destination(download_task_t& task) -> void;
+    // What upload_progress_save() writes.
+    auto upload_progress_state(const upload_entity_t& entity) -> nlohmann::json;
     auto upload_progress_save(upload_entity_t& entity, bool immediate = false) -> void;
     auto upload_progress_restore(upload_entity_t& entity) -> void;
     auto upload_progress_ready(upload_task_t& task) -> void;
@@ -998,6 +1051,10 @@ export
     auto task_progress_save(load_task_t& task, bool immediate = false) -> void;
     auto upload_progress_show(upload_task_t& task) -> void;
     auto download_progress_show(download_task_t& task) -> void;
+    // What the row of a task says that waits for the user.
+    auto task_failure_text(const load_task_t& task) -> std::string;
+    // Whether an upload can go on without the files that cause problems.
+    auto upload_can_skip(const upload_task_t& task) -> bool;
 
     struct folder_page_plan_t
     {

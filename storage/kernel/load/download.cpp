@@ -60,22 +60,12 @@ namespace
 
     auto divide_up(std::uint64_t value, std::uint64_t by) -> std::uint64_t { return (value + by - 1) / by; }
 
-    auto utf8(const std::wstring& text) -> std::string { return lgo::path_utf8(std::filesystem::path{text}); }
-
-    // Windows limits ordinary paths to about 260 characters.
-    auto native(const std::filesystem::path& path) -> std::wstring
-    {
-        auto text = path.wstring();
-        if (text.size() < 240 || text.starts_with(L"\\\\?\\")) return text;
-        return text.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + text.substr(2) : L"\\\\?\\" + text;
-    }
-
     // Something is wrong with the disk, not with the data.
     struct disk_error_t : download_io_error_t
     {
         bool general{};  // it concerns the whole disk, not only this file
         disk_error_t(std::string_view action, const std::filesystem::path& path, DWORD code)
-        : download_io_error_t{std::format("{}：{}（{}）", action, lgo::path_utf8(path), text(code))},
+        : download_io_error_t{std::format("{}：{}（{}）", action, lgo::path_utf8(path), system_message(code))},
           general{is_general(code)} {}
 
         static auto is_general(DWORD code) -> bool
@@ -87,18 +77,6 @@ namespace
                 ERROR_FILE_INVALID, ERROR_BAD_NETPATH, ERROR_NETNAME_DELETED, ERROR_UNEXP_NET_ERR,
                 ERROR_NO_SYSTEM_RESOURCES, ERROR_NOT_ENOUGH_MEMORY};
             return std::ranges::contains(codes, code);
-        }
-        static auto text(DWORD code) -> std::string
-        {
-            if (code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL) return "磁碟空間不足";
-            wchar_t* buffer{};
-            const auto length = FormatMessageW(
-                FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                nullptr, code, 0, reinterpret_cast<wchar_t*>(&buffer), 0, nullptr);
-            std::wstring result(buffer ? buffer : L"", length);
-            LocalFree(buffer);
-            while (!result.empty() && result.back() <= L' ') result.pop_back();
-            return result.empty() ? std::format("錯誤 {}", code) : utf8(result);
         }
     };
 
@@ -128,7 +106,7 @@ namespace
         {
             const auto error = patiently([&]
             {
-                m_handle = CreateFileW(native(path).c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
+                m_handle = CreateFileW(native_path(path).c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
                                        FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
                                        existing ? OPEN_EXISTING : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
                 return m_handle != INVALID_HANDLE_VALUE;
@@ -174,7 +152,7 @@ namespace
         // Returns false when another file already has this name.
         auto rename(const std::filesystem::path& path) -> bool
         {
-            const auto name = native(path);
+            const auto name = native_path(path);
             std::vector<std::uint64_t> buffer((sizeof(FILE_RENAME_INFO) + name.size() * sizeof(wchar_t)) / 8 + 1);
             auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
             info->FileNameLength = static_cast<DWORD>(name.size() * sizeof(wchar_t));
@@ -187,23 +165,11 @@ namespace
         }
     };
 
-    struct entry_info_t
-    {
-        bool directory{};
-        std::uint64_t size{};
-    };
-    auto inspect(const std::filesystem::path& path) -> std::optional<entry_info_t>
-    {
-        WIN32_FILE_ATTRIBUTE_DATA data{};
-        if (!GetFileAttributesExW(native(path).c_str(), GetFileExInfoStandard, &data)) return std::nullopt;
-        return entry_info_t{(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
-                            (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow};
-    }
     auto make_directory(const std::filesystem::path& path) -> void
     {
-        if (CreateDirectoryW(native(path).c_str(), nullptr)) return;
+        if (CreateDirectoryW(native_path(path).c_str(), nullptr)) return;
         const auto error = GetLastError();
-        if (const auto present = inspect(path); present && present->directory) return;
+        if (const auto present = disk_entry(path); present && present->directory) return;
         throw disk_error_t{"無法建立資料夾", path, error};
     }
 
@@ -250,10 +216,10 @@ namespace
     // it may be all that is left.
     auto abandon(const std::filesystem::path& path, const std::string& id, bool lost) -> void
     {
-        const auto part = native(part_path(path, id));
+        const auto part = native_path(part_path(path, id));
         auto kept = path;
         kept += L".incomplete";
-        if (!lost || !MoveFileExW(part.c_str(), native(kept).c_str(), 0)) DeleteFileW(part.c_str());
+        if (!lost || !MoveFileExW(part.c_str(), native_path(kept).c_str(), 0)) DeleteFileW(part.c_str());
     }
     auto abandon(const std::string& id, const json& record) -> void
     {
@@ -368,7 +334,7 @@ namespace
     // What an earlier session left of a file.
     struct leftover_t
     {
-        std::optional<entry_info_t> final{};
+        std::optional<disk_entry_t> final{};
         std::optional<index_ranges_t> done{};
     };
 
@@ -640,10 +606,11 @@ auto download_run_t::fail_locked(const std::filesystem::path& path, const std::s
 
 auto download_run_t::look(const file_t& file) const -> leftover_t
 {
-    leftover_t result{.final = inspect(file.path)};
+    leftover_t result;
+    if (const auto present = disk_entry(file.path)) result.final = *present;
     const auto record = saved.find(file.id);
     if (result.final || record == saved.end()) return result;
-    const auto part = inspect(part_path(file.path, file.id));
+    const auto part = disk_entry(part_path(file.path, file.id));
     if (!part || part->directory || part->size != file.size) return result;
     try
     {
@@ -916,7 +883,7 @@ auto download_run_t::reject(object_t object, const std::string& reason, outcome_
 // Whether other files would fail as well.
 auto download_run_t::hopeless(const disk_error_t& failure) -> bool
 {
-    if (failure.general || !inspect(folder ? root : root.parent_path())) return true;
+    if (failure.general || !disk_entry(folder ? root : root.parent_path())) return true;
     std::lock_guard lock{engine->mutex};
     return !usable && ++refusals >= 3;
 }
@@ -1070,7 +1037,7 @@ auto download_run_t::check_space() -> void
     }
     ULARGE_INTEGER available{};
     const auto place = folder ? root : root.parent_path();
-    if (!needed || !GetDiskFreeSpaceExW(native(place).c_str(), &available, nullptr, nullptr) ||
+    if (!needed || !GetDiskFreeSpaceExW(native_path(place).c_str(), &available, nullptr, nullptr) ||
         available.QuadPart >= needed) return;
     std::lock_guard lock{engine->mutex};
     if (error.empty())

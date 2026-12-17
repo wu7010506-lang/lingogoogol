@@ -99,11 +99,10 @@ auto upload_mark_finished(upload_entity_t& entity) -> void
     folder.m_pages = {};
     folder.m_done_pages = {};
 }
-auto upload_progress_save(upload_entity_t& entity, bool immediate) -> void
+auto upload_progress_state(const upload_entity_t& entity) -> json
 {
-    if (!entity.m_task->m_journal) return;
-    auto saved=json{{"main_id",dynamic_cast<upload_file_t*>(&entity) ?
-        static_cast<upload_file_t&>(entity).m_main_id : static_cast<upload_folder_t&>(entity).m_main_id}};
+    auto saved=json{{"main_id",dynamic_cast<const upload_file_t*>(&entity) ?
+        static_cast<const upload_file_t&>(entity).m_main_id : static_cast<const upload_folder_t&>(entity).m_main_id}};
     if (const auto* file=dynamic_cast<const upload_file_t*>(&entity))
     {
         const bool finished = upload_finished(*file);
@@ -137,6 +136,12 @@ auto upload_progress_save(upload_entity_t& entity, bool immediate) -> void
         saved["load_end"]=folder.m_load_end;
         saved["pages"] = finished ? json::array() : pages_save(folder.m_pages);
     }
+    return saved;
+}
+auto upload_progress_save(upload_entity_t& entity, bool immediate) -> void
+{
+    if (!entity.m_task->m_journal) return;
+    const auto saved=upload_progress_state(entity);
     if (immediate)
         entity.m_task->m_journal->progress("upload:"+entity.m_path_local,saved);
     else

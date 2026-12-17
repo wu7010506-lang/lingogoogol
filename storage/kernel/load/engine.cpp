@@ -22,7 +22,12 @@ import storage.state;
 //
 // What is saved: IDs before they are used, and which chunks and pages of a file exist.
 // Everything that was in flight during a crash is sent again with the same ID. Google
-// answers 409 for a blob that already exists, which is then compared.
+// answers 409 for a blob that already exists, which is then compared, and overwritten if
+// it belongs to an earlier version.
+//
+// A file that cannot be read, or that changes meanwhile, does not stop the others. Folders
+// are written after all files have been read. If there were problems, the task stops before
+// that and asks the user, who can repair them or leave these files out.
 namespace
 {
     using nlohmann::json;
@@ -59,26 +64,36 @@ namespace
         append(to.fields, from.fields);
     }
 
-    // A blob that was created before an interruption may contain the same data in
-    // another encoding, because the compressor has changed since.
-    auto content_equivalent(std::string_view response, std::string_view request) -> bool
+    auto same_data(const json& a, const json& b) -> bool
+    {
+        // Lists of IDs or entries are plain text, unlike the contents of a file.
+        const auto& text = b.at("description").get_ref<const std::string&>();
+        if (text.starts_with('[')) return a.value("description", "") == text;
+        try { return content_blob_decode(a) == content_blob_decode(b); }
+        catch (const std::exception&) { return false; }
+    }
+
+    // A blob that has been created before an interruption. Its ID was reserved for the same
+    // place in the same file or folder, or it is not ours.
+    auto compare_existing(std::string_view response, std::string_view request) -> existing_blob_t
     {
         try
         {
             const auto remote = json::parse(response), local = json::parse(request);
-            if (remote.at("id") != local.at("id") || remote.value("trashed", false)) return false;
+            if (remote.at("id") != local.at("id") || remote.value("trashed", false)) return existing_blob_t::foreign;
             const std::string space = local.contains("parents") ? "appDataFolder" : "drive";
-            if (std::ranges::none_of(remote.at("spaces"), [&](const json& entry) { return entry == space; })) return false;
-            auto identity = [](const json& blob)
-            {
-                auto name = json::parse(blob.at("name").get<std::string>());
-                name.erase("c");
-                name.erase("r");
-                return name;
-            };
-            return identity(remote) == identity(local) && content_blob_decode(remote) == content_blob_decode(local);
+            if (std::ranges::none_of(remote.at("spaces"), [&](const json& entry) { return entry == space; }))
+                return existing_blob_t::foreign;
+            const auto name_of = [](const json& blob) { return json::parse(blob.at("name").get<std::string>()); };
+            auto there = name_of(remote), here = name_of(local);
+            if (there.at("parent") != here.at("parent") || there.value("name", "") != here.value("name", ""))
+                return existing_blob_t::foreign;
+            // The compressor may have changed since, so compare what is inside.
+            for (auto* name : {&there, &here})
+                for (const auto* key : {"c", "r"}) name->erase(key);
+            return there == here && same_data(remote, local) ? existing_blob_t::same : existing_blob_t::outdated;
         }
-        catch (const std::exception&) { return false; }
+        catch (const std::exception&) { return existing_blob_t::foreign; }
     }
 
     // Progress of one file or folder. The planner creates it and collects `retire`
@@ -87,6 +102,8 @@ namespace
     {
         upload_entity_t* entity{};
         std::string id;                 // main blob
+        std::string source;             // what the user has selected: this file or a folder above
+        std::atomic_bool failed{};      // cannot be read, so nothing else of it is needed
         std::uint64_t left{};           // chunks and pages that are not finished
         index_ranges_t chunks, pages;   // finished ones
         bool dirty{};
@@ -97,6 +114,8 @@ namespace
         std::shared_ptr<entity_work_t> file;
         std::uint64_t index{}, size{};
         std::string path, id, address;  // source file; chunk blob and its account
+        std::uint64_t file_size{};
+        std::int64_t write_time{};      // of the source file when the task started
         std::string data_address;       // account of all contents
         std::vector<std::string> ids;   // content blobs
         std::size_t left{};             // blobs that do not exist yet
@@ -170,8 +189,10 @@ struct upload_run_t
     std::map<std::string, bin_t> bins;  // by account
     std::deque<build_t> builds;
     std::size_t ready{}, bytes{}, objects{};
+    std::size_t building{};  // contents that have not been read
     std::map<std::string, std::size_t> outstanding;
     std::vector<std::shared_ptr<entity_work_t>> complete_already;
+    std::vector<upload_problem_t> problems;
     std::uint64_t undispatched{};
     bool suspended{};
     std::string error;
@@ -218,6 +239,8 @@ struct upload_run_t
 
     // Planner
     auto plan_loop() -> void;
+    auto plan_entities(bool folders) -> bool;
+    auto files_read() -> bool;
     auto plan_next(cursor_t& at, plan_t& plan) -> void;
     auto plan_folder(upload_folder_t& folder, plan_t& plan) -> void;
     auto plan_page(cursor_t& at, upload_file_t& file, plan_t& plan) -> void;
@@ -249,6 +272,9 @@ struct upload_run_t
             if (const auto found = counts->find(address); found != counts->end())
                 found->second -= std::min(found->second, count);
     }
+    // Objects that have been created, or never will be.
+    auto settle_locked(const std::string& address, std::size_t count, std::size_t cost) -> void;
+    auto give_up_locked(const chunk_work_t& chunk, std::span<const std::uint16_t> contents) -> void;
     auto suspend_locked() -> void;
     auto resume_locked() -> void;
     auto stop_locked() -> void;
@@ -258,6 +284,7 @@ struct upload_run_t
     auto finish_entity(entity_work_t& work) -> void;
     auto checkpoint() -> void;
     auto poll() -> void;
+    auto report() -> void;
 
     auto account(const std::string& address) const -> const std::shared_ptr<google_account_t>&
     {
@@ -328,7 +355,7 @@ auto upload_run_t::data_account(std::size_t count, plan_t& plan) -> std::string
 auto upload_run_t::add_object(const std::string& address, object_t object, const std::string& id,
                               const std::string& name, const std::string& content, plan_t& plan) -> void
 {
-    object.part = blob_create_part(id, name, content, account(address)->appdata());
+    object.part = blob_create_part(id, name, content, account(address)->appdata(), compare_existing);
     object.cost = object.part->wire->size() + object_overhead;
     plan.bytes += object.cost;
     ++plan.count;
@@ -490,6 +517,8 @@ auto upload_run_t::plan_chunk(cursor_t& at, upload_file_t& file, plan_t& plan) -
     chunk->file = at.file;
     chunk->index = at.chunk;
     chunk->path = file.m_path_local;
+    chunk->file_size = file.m_size;
+    chunk->write_time = file.m_write_time;
     chunk->size = std::min(chunk_span, file.m_size - at.chunk * chunk_span);
     chunk->id = at.chunk_ids[at.chunk - at.page * page_chunks];
     chunk->address = at.chunk_address;
@@ -536,6 +565,18 @@ auto upload_run_t::plan_chunk(cursor_t& at, upload_file_t& file, plan_t& plan) -
 // One folder, or one chunk of a file together with the page it starts.
 auto upload_run_t::plan_next(cursor_t& at, plan_t& plan) -> void
 {
+    if (at.file && at.file->failed)
+    {
+        const auto& file = static_cast<const upload_file_t&>(*task.m_entity_arr[at.entity]);
+        const auto rest = (divide_up(file.m_size, chunk_span) - at.chunk) * (page_chunks + 1);
+        at.file.reset();
+        at.done.reset();
+        ++at.entity;
+        std::lock_guard lock{engine->mutex};
+        undispatched -= std::min(undispatched, rest);
+        return;
+    }
+
     auto& entity = *task.m_entity_arr[at.entity];
     if (auto* folder = dynamic_cast<upload_folder_t*>(&entity))
     {
@@ -556,6 +597,9 @@ auto upload_run_t::plan_next(cursor_t& at, plan_t& plan) -> void
         at.file = std::make_shared<entity_work_t>();
         at.file->entity = &file;
         at.file->id = file.m_main_id;
+        at.file->source = lgo::path_utf8(lgo::utf8_path(file.m_path_local).parent_path());
+        for (const auto* folder = file.m_parent; folder && folder != &task.m_pos; folder = folder->m_parent)
+            at.file->source = folder->m_path_local;
         at.file->chunks = done->chunks;
         at.file->pages = done->pages;
         at.file->left = chunks + pages - std::min(chunks + pages, ranges_count(done->chunks) + ranges_count(done->pages));
@@ -606,6 +650,7 @@ auto upload_run_t::commit(plan_t& plan) -> void
             claimed -= covered;
             if (covered < count) claim_locked(address, count - covered);
             bins[address].building += count;
+            building += count;
             builds.push_back(std::move(job));
         }
         for (const auto& [address, rest] : plan.claimed)
@@ -636,6 +681,21 @@ auto upload_run_t::plan_loop() -> void
         std::lock_guard lock{engine->mutex};
         undispatched = total;
     }
+    // Until every file has been read, it is not certain what the folders contain.
+    if (plan_entities(false) && files_read()) plan_entities(true);
+}
+
+// Returns whether all of them are or could be read.
+auto upload_run_t::files_read() -> bool
+{
+    std::unique_lock lock{engine->mutex};
+    engine->room.wait(lock, [&] { return cancelled || !building; });
+    return !cancelled && problems.empty() && task.m_problems.empty();
+}
+
+// Plans all files or all folders. Returns false after a cancellation.
+auto upload_run_t::plan_entities(bool folders) -> bool
+{
     for (cursor_t cursor; cursor.entity < task.m_entity_arr.size();)
     {
         {
@@ -648,7 +708,7 @@ auto upload_run_t::plan_loop() -> void
                 return (engine->bytes < window_bytes && engine->objects < engine->window()) ||
                        (objects < commit_objects && bytes < commit_bytes);
             });
-            if (cancelled) return;
+            if (cancelled) return false;
         }
         auto next = cursor;
         plan_t plan;
@@ -656,8 +716,10 @@ auto upload_run_t::plan_loop() -> void
         {
             while (!plan.full() && next.entity < task.m_entity_arr.size())
             {
-                if (cancelled || control->cancelled) return discard(plan);
-                plan_next(next, plan);
+                if (cancelled || control->cancelled) { discard(plan); return false; }
+                const bool folder = dynamic_cast<const upload_folder_t*>(task.m_entity_arr[next.entity].get()) != nullptr;
+                if (folder == folders) plan_next(next, plan);
+                else ++next.entity;
             }
             commit(plan);
             cursor = std::move(next);
@@ -665,13 +727,38 @@ auto upload_run_t::plan_loop() -> void
         catch (const std::exception& failure)
         {
             discard(plan);
-            if (cancelled || control->cancelled) return;
+            if (cancelled || control->cancelled) return false;
             // The GUI thread pauses the task with this text. After a retry the
             // same step runs again from the last durable position.
             std::lock_guard lock{engine->mutex};
             error = *failure.what() ? failure.what() : "Upload planning failed.";
         }
     }
+    return true;
+}
+
+auto upload_run_t::settle_locked(const std::string& address, std::size_t count, std::size_t cost) -> void
+{
+    release_locked(address, count);
+    bytes -= std::min(bytes, cost);
+    objects -= std::min(objects, count);
+    if (!suspended)
+    {
+        engine->bytes -= std::min(engine->bytes, cost);
+        engine->objects -= std::min(engine->objects, count);
+    }
+    engine->room.notify_all();
+}
+
+auto upload_run_t::give_up_locked(const chunk_work_t& chunk, std::span<const std::uint16_t> contents) -> void
+{
+    std::size_t cost{};
+    for (const std::uint64_t index : contents)
+        cost += content_cost(std::min(content_span, chunk.size - index * content_span));
+    bins[chunk.data_address].building -= contents.size();
+    building -= contents.size();
+    undispatched -= std::min<std::uint64_t>(undispatched, contents.size());
+    settle_locked(chunk.data_address, contents.size(), cost);
 }
 
 auto upload_run_t::build(build_t& job) -> void
@@ -681,11 +768,19 @@ auto upload_run_t::build(build_t& job) -> void
     std::vector<object_t> done;
     std::size_t next{};
     std::string failure;
+    std::optional<upload_problem_t> problem;
     // Returns whether the rest of the job is still wanted.
     auto deliver = [&]() -> bool
     {
         std::lock_guard lock{engine->mutex};
         if (cancelled) return false;
+        if (problem || chunk.file->failed)
+        {
+            // Whoever takes the remaining jobs of this file will find that it has failed.
+            if (problem && !chunk.file->failed.exchange(true)) problems.push_back(std::move(*problem));
+            give_up_locked(chunk, std::span{job.contents}.subspan(next - done.size()));
+            return false;
+        }
         if (suspended || !failure.empty())
         {
             next -= done.size();
@@ -696,6 +791,8 @@ auto upload_run_t::build(build_t& job) -> void
         }
         auto& bin = bins[chunk.data_address];
         bin.building -= done.size();
+        building -= done.size();
+        if (!building) engine->room.notify_all();
         ready += done.size();
         std::ranges::move(done, std::back_inserter(bin.ready));
         done.clear();
@@ -703,42 +800,49 @@ auto upload_run_t::build(build_t& job) -> void
     };
     try
     {
+        if (chunk.file->failed) { deliver(); return; }
         const bool appdata = account(chunk.data_address)->appdata();
-        auto stream{lgo::create_ifstream(chunk.path)};
-        if (!stream.is_open()) throw std::runtime_error{"Cannot open upload source file: " + chunk.path};
+        const source_file_t source{lgo::utf8_path(chunk.path)};
+        // A file that changes while it is read would become a mixture of two versions.
+        const auto verify = [&]
+        {
+            const auto now = source.entry();
+            if (now.size != chunk.file_size || (chunk.write_time && now.write_time != chunk.write_time))
+                throw source_error_t{source_changed};
+        };
+        verify();
         const json base{{"parent", chunk.id}, {"parent_account", chunk.address}};
-        auto position = std::numeric_limits<std::uint64_t>::max();
         while (next < job.contents.size())
         {
             if (cancelled) return;
+            // The last ones are delivered after the file has been verified again.
+            if (done.size() == 2 * batch_parts && !deliver()) return;
             const std::uint64_t index{job.contents[next]};
-            const auto offset = chunk.index * chunk_span + index * content_span;
             const auto size = std::min(content_span, chunk.size - index * content_span);
-            std::string raw(size, '\0');
-            try
-            {
-                if (position != offset) stream.seekg(static_cast<std::streamoff>(offset));
-                stream.read(raw.data(), static_cast<std::streamsize>(size));
-            }
-            catch (const std::ios_base::failure&) {}
-            if (stream.gcount() != static_cast<std::streamsize>(size))
-                throw std::runtime_error{"The upload source could not be read completely: " + chunk.path};
-            position = offset + size;
+            auto raw = source.read(chunk.index * chunk_span + index * content_span, size);
             auto name = base;
             const auto content = content_blob_encode(std::move(raw), zstd, name);
             object_t object{.chunk = shared, .index = index, .raw = static_cast<std::uint32_t>(size),
                             .cost = content_cost(size)};
-            object.part = blob_create_part(chunk.ids[index], name.dump(), content, appdata, content_equivalent);
+            object.part = blob_create_part(chunk.ids[index], name.dump(), content, appdata, compare_existing);
             done.push_back(std::move(object));
             ++next;
-            if (done.size() == 2 * batch_parts && !deliver()) return;
         }
+        verify();
+    }
+    catch (const source_error_t& error)
+    {
+        // Without its disk no other file can be read either. Then the task waits for it.
+        const auto& root = chunk.file->source;
+        if (const auto there = disk_entry(lgo::utf8_path(root)); there || error.code == source_changed)
+            problem = upload_problem_t{chunk.path, error.what(), error.missing()};
+        else failure = std::format("無法讀取 {}（{}）", root, system_message(there.error()));
     }
     catch (const std::exception& error)
     {
         failure = *error.what() ? error.what() : "Cannot read upload source.";
     }
-    if (!done.empty() || !failure.empty()) deliver();
+    if (!done.empty() || !failure.empty() || problem) deliver();
 }
 
 auto upload_engine_state_t::build_loop(std::stop_token stop) -> void
@@ -787,6 +891,7 @@ auto upload_run_t::suspend_locked() -> void
             if (!object.raw) { kept.push_back(std::move(object)); continue; }
             dropped[object.chunk].push_back(static_cast<std::uint16_t>(object.index));
             ++bin.building;
+            ++building;
             --ready;
         }
         bin.ready = std::move(kept);
@@ -811,7 +916,7 @@ auto upload_run_t::stop_locked() -> void
     suspend_locked();
     builds.clear();
     bins.clear();
-    ready = 0;
+    ready = building = 0;
     for (const auto& [address, count] : std::exchange(outstanding, {}))
         if (const auto found = engine->outstanding.find(address); found != engine->outstanding.end())
             found->second -= std::min(found->second, count);
@@ -833,6 +938,7 @@ auto upload_run_t::complete(std::vector<object_t>& done, const std::string& addr
     bool finished{};
     auto advance = [&](const std::shared_ptr<entity_work_t>& work, index_ranges_t& ranges, std::uint64_t index)
     {
+        if (work->failed) return;
         ranges_add(ranges, index);
         if (--work->left == 0)
         {
@@ -854,16 +960,8 @@ auto upload_run_t::complete(std::vector<object_t>& done, const std::string& addr
     }
     {
         std::lock_guard lock{engine->mutex};
-        release_locked(address, done.size());
-        bytes -= std::min(bytes, released);
-        objects -= std::min(objects, done.size());
-        if (!suspended)
-        {
-            engine->bytes -= std::min(engine->bytes, released);
-            engine->objects -= std::min(engine->objects, done.size());
-        }
+        settle_locked(address, done.size(), released);
     }
-    engine->room.notify_all();
     done.clear();
     unsaved = unshown = true;
     task.m_progress += raw;
@@ -901,6 +999,29 @@ auto upload_run_t::poll() -> void
         upload_progress_show(task);
     }
     if (now >= next_checkpoint) checkpoint();
+}
+
+// Everything that could be read has been uploaded. The user decides about the rest.
+auto upload_run_t::report() -> void
+{
+    checkpoint();
+    {
+        std::lock_guard lock{engine->mutex};
+        std::ranges::move(std::exchange(problems, {}), std::back_inserter(task.m_problems));
+    }
+    auto& all = task.m_problems;
+    std::ranges::sort(all, {}, &upload_problem_t::path);
+    std::string log;
+    for (const auto& [path, reason, missing] : all | std::views::take(1000))
+        log += std::format("Upload problem: {} ({})\n", path, reason);
+    lgo::log_file(log + std::format("Upload problems: {}\n", all.size()));
+    // Many files are free again after a while, and a file that has changed is complete now.
+    const bool hopeful = std::ranges::any_of(all, [](const auto& problem) { return !problem.missing; });
+    if (hopeful && task.m_retry_prepare && !std::exchange(task.m_tried_again, true))
+        return task.m_retry_prepare();
+    task.m_preparation_failed = true;  // retry starts by looking at the files again
+    task.m_error = std::format("{} 個項目無法上傳，其他都已上傳：{}（{}）", all.size(), all.front().path, all.front().reason);
+    task.m_control->fail(task.m_error);
 }
 
 upload_engine_t::upload_engine_t(std::shared_ptr<request_lanes_t> lanes)
@@ -987,6 +1108,7 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
     std::vector<std::shared_ptr<entity_work_t>> complete_already;
     std::vector<object_t> objects;
     std::string address, failure;
+    bool incomplete{};
     std::shared_ptr<request_lanes_t::lane_t> lane;
     const auto limit = state.m_settings.batch_request
         ? std::clamp<std::size_t>(state.m_settings.batch_size, 1, batch_parts) : std::size_t{1};
@@ -1004,6 +1126,7 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
             run->resume_locked();
             complete_already.swap(run->complete_already);
         }
+        incomplete = !run->planning && !run->objects && !(run->problems.empty() && task.m_problems.empty());
         if (run->ready && failure.empty())
         {
             // Full batches while requests outnumber the free slots, smaller ones when
@@ -1043,6 +1166,7 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
     if (!failure.empty())
     {
         run->checkpoint();
+        task.m_error = failure;
         task.m_control->fail(failure);
         return false;
     }
@@ -1052,6 +1176,7 @@ auto upload_engine_t::begin(load_state_t& state, curl_multi_worker_t& multi, cur
         run->unsaved = true;
         if (task.m_end_progress != task.m_entity_arr.end()) upload_complete(task.m_end_progress->get());
     }
+    if (incomplete) run->report();
     if (objects.empty()) return false;
 
     easy.m_account_context = run->account(address);

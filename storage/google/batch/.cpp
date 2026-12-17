@@ -29,6 +29,27 @@ namespace
         return req;
     }
 
+    // Gives an existing blob the content that the request wanted to create.
+    auto make_replace_request(const http_request_t& create, const std::string& id) -> http_request_t
+    {
+        auto blob = nlohmann::json::parse(create.body_get());
+        blob.erase("id");
+        blob.erase("parents");
+        http_request_t req;
+        req.host_set(google_easy_t::default_api_host());
+        req.path_set("/drive/v3/files/" + id);
+        req.query_set("fields", "id");
+        req.header_set("Content-Type", "application/json; charset=UTF-8");
+        req.method_set("PATCH");
+        req.body_set(blob.dump());
+        return req;
+    }
+
+    auto method_units(std::string_view verb) -> std::uint64_t
+    {
+        return verb == "POST" || verb == "PATCH" || verb == "DELETE" ? 50 : 5;
+    }
+
     auto class_priority(http_error_class_t cls) -> int
     {
         switch (cls)
@@ -278,15 +299,14 @@ auto google_batch_part_t::request() const -> http_request_t
 }
 
 auto google_batch_t::part_make(http_request_t request, std::optional<blob_create_verify_t> verify,
-                               decltype(google_batch_part_t::equivalent) equivalent)
+                               blob_compare_t compare)
     -> std::shared_ptr<const google_batch_part_t>
 {
     auto part = std::make_shared<google_batch_part_t>();
     part->id = prepared_serial.fetch_add(1, std::memory_order_relaxed);
-    const auto verb = request.method_get();
-    part->units = (verb == "POST" || verb == "PATCH" || verb == "DELETE") ? 50 : 5;
+    part->units = method_units(request.method_get());
     part->verify = std::move(verify);
-    part->equivalent = equivalent;
+    part->compare = compare;
     auto text = section_text(part->id, request.to_str());
     part->body_size = request.body_get().size();
     part->body_begin = text.size() - 2 - part->body_size;
@@ -347,15 +367,20 @@ auto google_batch_t::estimated_quota_units() const -> std::uint64_t
     for (const auto& [unused, part] : m_part)
     {
         if (part.m_valid || part.m_verify_permanent_fail) continue;
-        if (part.m_verify_phase != create_verify_phase_t::none)
-            sum += 5ULL;
-        else
-        {
-            const auto& v = part.m_request.method_get();
-            sum += (v == "POST" || v == "PATCH" || v == "DELETE") ? 50ULL : 5ULL;
-        }
+        const bool reads = part.m_verify_phase == create_verify_phase_t::precheck_get ||
+                           part.m_verify_phase == create_verify_phase_t::conflict_get;
+        sum += reads ? 5 : method_units(part.m_request.method_get());
     }
     return sum;
+}
+
+auto google_batch_t::part_request(const part_t& part) -> http_request_t
+{
+    const auto phase = part.m_create_verify ? part.m_verify_phase : create_verify_phase_t::none;
+    if (phase == create_verify_phase_t::precheck_get || phase == create_verify_phase_t::conflict_get)
+        return make_verify_get_request(*part.m_create_verify);
+    auto request = part.m_prepared ? part.m_prepared->request() : part.m_request;
+    return phase == create_verify_phase_t::replace ? make_replace_request(request, part.m_create_verify->id) : request;
 }
 
 auto google_batch_t::method_post() -> void
@@ -396,19 +421,9 @@ auto google_batch_t::method_single() -> void
 {
     if (m_part.size()!=1) throw std::logic_error{"A direct request requires exactly one part."};
     m_direct = true;
-    const auto& part = m_part.begin()->second;
-    if (part.m_verify_phase != create_verify_phase_t::none && part.m_create_verify)
-    {
-        const auto verify_req = make_verify_get_request(*part.m_create_verify);
-        configure_direct_request(verify_req);
-        m_last_attempt_units = 5ULL;
-    }
-    else
-    {
-        configure_direct_request(part.m_prepared ? part.m_prepared->request() : part.m_request);
-        const auto v = part.m_request.method_get();
-        m_last_attempt_units = (v == "POST" || v == "PATCH" || v == "DELETE") ? 50ULL : 5ULL;
-    }
+    const auto request = part_request(m_part.begin()->second);
+    configure_direct_request(request);
+    m_last_attempt_units = method_units(request.method_get());
 }
 
 auto google_batch_t::evaluate_replay_journal() -> bool
@@ -656,17 +671,27 @@ auto google_batch_t::parse() -> void
                 return;
             }
 
-            // Verification GET response (precheck_get or conflict_get).
+            // The blob exists already: it has just been read, or overwritten.
             if (code >= 200 && code < 300)
             {
-                if (verify_created_blob_response(body, verify) ||
-                    (part.m_prepared && part.m_prepared->equivalent &&
-                     part.m_prepared->equivalent(body, part.m_prepared->body())))
+                const bool replaced = part.m_verify_phase == create_verify_phase_t::replace;
+                const auto existing = replaced || verify_created_blob_response(body, verify) ? existing_blob_t::same
+                    : part.m_prepared && part.m_prepared->compare
+                        ? part.m_prepared->compare(body, part.m_prepared->body()) : existing_blob_t::foreign;
+                if (existing == existing_blob_t::same)
                 {
                     part.m_valid = true;
                     part.m_verify_phase = create_verify_phase_t::none;
                     part.m_response = http_response_t{"HTTP/1.1 200 OK\r\n\r\n{\"id\":\"" + verify.id + "\"}"};
                     queue_pending_confirm(verify.id);
+                    m_had_verify_transition = true;
+                    if (replaced) m_had_write_success = true;
+                    return;
+                }
+                if (existing == existing_blob_t::outdated)
+                {
+                    part.m_verify_phase = create_verify_phase_t::replace;
+                    part.m_response = resp;
                     m_had_verify_transition = true;
                     return;
                 }
@@ -862,8 +887,9 @@ auto google_batch_t::parse() -> void
             const auto& resp = parsed.at(id);
             const auto reason = google_api_error_reason(resp.body_get());
             const auto& req = m_part.at(id).m_request;
-            const auto req_verb = m_part.at(id).m_verify_phase != create_verify_phase_t::none
-                ? std::string{ "GET" } : req.method_get();
+            const auto phase = m_part.at(id).m_verify_phase;
+            const std::string req_verb = phase == create_verify_phase_t::none ? req.method_get()
+                : phase == create_verify_phase_t::replace ? "PATCH" : "GET";
             log_http_error_exchange(std::stol(resp.status_code_get()),
                 req_verb + " " + sanitize_drive_path(req.path_get()),
                 "HTTP " + resp.status_code_get() + (reason.empty() ? "" : " (" + reason + ")"),
@@ -1017,6 +1043,14 @@ auto google_batch_t::resume() -> void
     m_had_auth_error = false;
     m_had_write_success = false;
     m_had_verify_transition = false;
+    // After a rejection the user has asked for another attempt: start over with those parts.
+    if (std::ranges::all_of(m_part, [](const auto& entry)
+            { return entry.second.m_valid || entry.second.m_verify_permanent_fail; }))
+        for (auto& [unused, part] : m_part)
+        {
+            part.m_verify_permanent_fail = false;
+            part.m_verify_404_attempts = 0;
+        }
     if (m_direct)
     {
         const auto saved = auth_retries();
@@ -1085,7 +1119,7 @@ auto google_batch_t::body_generate_prepared() -> bool
     for (const auto& [id, part] : m_part)
     {
         if (part.m_valid || part.m_verify_permanent_fail) continue;
-        // Verification reads are small and go out first, in an ordinary body.
+        // Questions about existing blobs go out first, in an ordinary body.
         if (part.m_verify_phase != create_verify_phase_t::none) return false;
         prepared = prepared || part.m_prepared;
         deflated = deflated || (part.m_prepared && part.m_prepared->deflated);
@@ -1161,18 +1195,9 @@ auto google_batch_t::body_generate() -> void
             continue;
         if (has_verify_parts && part.m_verify_phase == create_verify_phase_t::none)
             continue;
-        std::string content;
-        if (has_verify_parts && part.m_create_verify)
-        {
-            content = make_verify_get_request(*part.m_create_verify).to_str();
-            m_last_attempt_units += 5ULL;
-        }
-        else
-        {
-            content = part.m_request.to_str();
-            const auto& v = part.m_request.method_get();
-            m_last_attempt_units += (v == "POST" || v == "PATCH" || v == "DELETE") ? 50ULL : 5ULL;
-        }
+        const auto request = part_request(part);
+        const auto content = request.to_str();
+        m_last_attempt_units += method_units(request.method_get());
         m_body += "Content-Type: application/http\r\n";
         m_body += "Content-Transfer-Encoding: binary\r\n";
         m_body += "Content-ID: " + std::to_string(id) + "\r\n";

@@ -10,6 +10,15 @@ import storage.google.account;
 
 export
 {
+    // What is known about a blob that already has the ID of a new one.
+    enum class existing_blob_t
+    {
+        foreign,  // never touched
+        same,     // holds the same data, perhaps compressed by another zstd version
+        outdated  // an earlier version of the new one, which replaces it
+    };
+    using blob_compare_t = existing_blob_t (*)(std::string_view response, std::string_view request);
+
     // One request of a batch, encoded once on a preparation thread. With gzip the
     // section is deflated on its own and ends on a byte boundary, so any subset of
     // sections joins into one valid gzip body. Building and resending an envelope
@@ -25,9 +34,8 @@ export
         bool deflated{};
         std::uint64_t units{};
         std::optional<blob_create_verify_t> verify;
-        // Decides whether an existing blob whose bytes differ from the request still
-        // holds the same data, for example because another zstd version compressed it.
-        bool (*equivalent)(std::string_view response, std::string_view request){};
+        // Judges an existing blob whose bytes differ from the request.
+        blob_compare_t compare{};
 
         auto body() const -> std::string;
         auto request() const -> http_request_t;
@@ -61,7 +69,7 @@ export
         auto copy_part_from(const google_batch_t& source, std::uint64_t source_id) -> std::uint64_t;
         // Thread-safe: uses no transport handle.
         static auto part_make(http_request_t request, std::optional<blob_create_verify_t> verify = {},
-                              decltype(google_batch_part_t::equivalent) equivalent = nullptr)
+                              blob_compare_t compare = nullptr)
             -> std::shared_ptr<const google_batch_part_t>;
         auto part_add(std::shared_ptr<const google_batch_part_t> part) -> std::uint64_t;
         // Opt in per part: replayed DELETEs can legitimately return 404. A
@@ -105,6 +113,8 @@ export
             std::shared_ptr<const google_batch_part_t> m_prepared{};
         };
 
+        // What the current phase of a part asks for.
+        static auto part_request(const part_t& part) -> http_request_t;
         auto body_generate() -> void;
         auto body_generate_prepared() -> bool;
         auto body_payload() -> std::string;
