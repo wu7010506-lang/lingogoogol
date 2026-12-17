@@ -1003,7 +1003,7 @@ namespace
                 const auto body = hdr_end == std::string::npos ? std::string{} : raw.substr(hdr_end + 4);
                 const auto [st, b] = handle_single(method, target, body);
                 return { st, st < 300 ? "OK" : "Err", {}, b };
-            }, 8);
+            }, 40); // Every connection keeps a thread busy, and the tests use up to 32 of them.
     }
 
     auto drive_upload_and_download_roundtrip(const std::string& pem,

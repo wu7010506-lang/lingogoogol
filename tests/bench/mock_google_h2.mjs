@@ -26,7 +26,7 @@ const opt = {
     uplink: 11.48e6,            // bytes/s shared by every request body
     downlink: 11.48e6,          // bytes/s shared by every response body
     createMs: 500, patchMs: 500, getMs: 200, idsMs: 300,
-    overheadMs: 1000, singleMs: 900, jitter: 0.35,
+    overheadMs: 1000, singleMs: 900, singleGetMs: 100, jitter: 0.35,
     accountSlots: 16,           // concurrent operations served per account
     streams: 100,               // SETTINGS_MAX_CONCURRENT_STREAMS
     batchFail: 0.0,             // chance that a whole batch returns 500
@@ -34,6 +34,8 @@ const opt = {
     resetRate: 0.0,             // chance that a connection is dropped per request
     userUnits: 325000, projectUnits: 1000000,   // documented units per minute
     store: 'hash',              // 'full' keeps content for downloads
+    batchPlain: false,          // never compress the answer to a batch
+    missRate: 0.0,              // chance that a blob is not found, at any time
     quiet: false, statsFile: '',
 };
 for (let i = 2; i < process.argv.length; ++i) {
@@ -139,7 +141,8 @@ const apply = (account, method, target, body) => {
         const key = doc.id ?? `legacy${nextId++}`;
         if (blobs.has(key)) { ++stats.duplicates; return [409, errorBody(409, 'fileIdInUse')]; }
         const description = doc.description ?? '';
-        const entry = { name: doc.name ?? '', owner: account.email, length: description.length };
+        const entry = { name: doc.name ?? '', owner: account.email, length: description.length,
+                        appProperties: doc.appProperties };
         if (opt.store === 'full' || description.startsWith('[') || description.length < 64)
             entry.description = description;
         else entry.hash = crypto.createHash('sha256').update(description).digest('hex');
@@ -154,8 +157,13 @@ const apply = (account, method, target, body) => {
     if (method === 'GET') {
         ++stats.gets;
         const entry = blobs.get(id);
+        // Nothing is shared: each account only sees what it created.
+        if ((entry.owner && entry.owner !== account.email) || (opt.missRate && random() < opt.missRate)) {
+            ++stats.notFound;
+            return [404, errorBody(404, 'notFound')];
+        }
         return [200, JSON.stringify({ id, name: entry.name, description: entry.description ?? '',
-                                      spaces: ['drive'], trashed: false })];
+                                      spaces: ['drive'], trashed: false, appProperties: entry.appProperties })];
     }
     if (method === 'PATCH') {
         ++stats.patches;
@@ -285,10 +293,11 @@ const handle = async (stream, headers) => {
                        `HTTP/1.1 ${status} ${status < 300 ? 'OK' : 'Error'}\r\nContent-Type: application/json; charset=UTF-8\r\n` +
                        `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}\r\n`;
             }
-            return respond(stream, 200, { 'content-type': 'multipart/mixed; boundary=batch_mock' }, `${out}--batch_mock--\r\n`, headers);
+            return respond(stream, 200, { 'content-type': 'multipart/mixed; boundary=batch_mock' }, `${out}--batch_mock--\r\n`,
+                opt.batchPlain ? {} : headers);
         }
         ++stats.singles;
-        await sleep(jittered(method === 'GET' ? 100 : opt.singleMs));
+        await sleep(jittered(method === 'GET' ? opt.singleGetMs : opt.singleMs));
         const [status, body] = await operate(account, method, path, text);
         return respond(stream, status, { 'content-type': 'application/json' }, body, headers);
     } finally { --account.lanes; --stats.lanesNow; }
