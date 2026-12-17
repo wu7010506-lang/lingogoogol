@@ -20,10 +20,13 @@ export
 
     struct google_rate_limiter_config_t
     {
-        std::size_t sa_init{ 12 };
+        // Google runs a batch at about two writes per second. These windows start
+        // below its published quota of 333 writes per second and project, and
+        // shrink as soon as it reports a lower limit.
+        std::size_t sa_init{ 16 };
         std::size_t sa_min{ 1 };
         std::size_t sa_max{ 32 };
-        std::size_t proj_init{ 48 };
+        std::size_t proj_init{ 112 };
         std::size_t proj_min{ 2 };
         std::size_t proj_max{ 256 };
         std::chrono::milliseconds shrink_debounce{ 500 };
