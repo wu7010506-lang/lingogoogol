@@ -104,6 +104,8 @@ namespace
     auto pump(load_state_t& state, const std::shared_ptr<load_task_t>& task, const options_t& options,
               const std::atomic_uint64_t& raw_bytes) -> result_t
     {
+        // Like a power failure: nothing is cleaned up, nothing is saved.
+        const auto crash = options.number("crash-" + task->m_type, 0);
         const auto workers = state.m_request_slots.load();
         const auto frame = std::chrono::duration_cast<clock_type::duration>(
             std::chrono::duration<double>{1. / options.number("fps", 60)});
@@ -124,6 +126,13 @@ namespace
         {
             const auto begin = clock_type::now();
             if (begin - start > timeout) { result.reason = "timeout"; break; }
+            if (crash > 0 && begin - start > std::chrono::duration<double>{crash})
+            {
+                std::println("CRASH {} after {:.1f} s and {:.1f} MB", task->m_type, crash,
+                             static_cast<double>(raw_bytes.load() - bytes_start) / 1e6);
+                std::fflush(stdout);
+                TerminateProcess(GetCurrentProcess(), 77);
+            }
             if (task->m_control->paused && !task->m_control->user_paused)
             { result.reason = "paused: " + task->m_control->reason(); break; }
             const auto deadline = begin + budget;
@@ -214,10 +223,15 @@ int main(int argc, char** argv)
         google_account_t::set_token_endpoint_for_test(host + "/token");
         google_easy_t::set_api_host_for_test(host);
         google_batch_t::gzip_enabled_set(options.number("gzip", 1) != 0);
-        post(host, "/__seed", nlohmann::json{{"root-id", {
-            {"name", nlohmann::json{{"name", "folder_root"}, {"parent", "null"}, {"parent_account", "null"},
-                                    {"next", "null"}, {"next_account", "null"}}.dump()},
-            {"description", "[]"}}}}.dump());
+        // A client that starts again after a crash continues with what it finds.
+        if (!std::filesystem::exists("started"))
+        {
+            post(host, "/__seed", nlohmann::json{{"root-id", {
+                {"name", nlohmann::json{{"name", "folder_root"}, {"parent", "null"}, {"parent_account", "null"},
+                                        {"next", "null"}, {"next_account", "null"}}.dump()},
+                {"description", "[]"}}}}.dump());
+            std::ofstream{"started"};
+        }
 
         const auto pem = generate_rsa_pem();
         const auto projects = options.count("projects", 5), total = options.count("accounts", 33);
@@ -260,12 +274,18 @@ int main(int argc, char** argv)
              std::ranges::any_of(queues, [](const auto& queue) { return queue->count() < 1000; });)
             std::this_thread::sleep_for(std::chrono::milliseconds{20});
 
-        begin_task(&state, session, std::filesystem::is_directory(source) ? "upload-folder" : "upload-file",
-                   lgo::path_utf8(source), "root-id");
-        const auto upload = state.m_task_list.front();
-        const auto sent = pump(state, upload, options, state.m_upload_raw_bytes);
-        show("upload", sent);
-        bool ok{sent.completed};
+        restore_tasks(&state, [&](const nlohmann::json&) { return session; });
+        bool ok{true};
+        if (!std::filesystem::exists("uploaded"))
+        {
+            if (state.m_task_list.empty())
+                begin_task(&state, session, std::filesystem::is_directory(source) ? "upload-folder" : "upload-file",
+                           lgo::path_utf8(source), "root-id");
+            const auto sent = pump(state, std::shared_ptr{state.m_task_list.back()}, options, state.m_upload_raw_bytes);
+            show("upload", sent);
+            ok = sent.completed;
+            if (ok) std::ofstream{"uploaded"};
+        }
 
         if (ok && options.number("download", 0) != 0)
         {
@@ -275,8 +295,9 @@ int main(int argc, char** argv)
             const auto id = entries.at(0).at("id").get<std::string>();
             const auto target = std::filesystem::absolute("downloaded");
             const bool folder = std::filesystem::is_directory(source);
-            begin_task(&state, session, folder ? "download-folder" : "download-file", lgo::path_utf8(target), id);
-            const auto received = pump(state, state.m_task_list.back(), options, state.m_download_raw_bytes);
+            if (state.m_task_list.empty())
+                begin_task(&state, session, folder ? "download-folder" : "download-file", lgo::path_utf8(target), id);
+            const auto received = pump(state, std::shared_ptr{state.m_task_list.back()}, options, state.m_download_raw_bytes);
             show("download", received);
             ok = received.completed;
             if (ok)
@@ -289,7 +310,8 @@ int main(int argc, char** argv)
             }
         }
         std::println("SERVER {}", post(host, "/__stats", "{}"));
-        state.m_upload_prefetch->cancel_owner(upload->m_control);
+        for (const auto* list : {&state.m_task_list, &state.m_finished_tasks})
+            for (const auto& task : *list) state.m_upload_prefetch->cancel_owner(task->m_control);
         state.m_task_list.clear();
         state.m_finished_tasks.clear();
         close = true;

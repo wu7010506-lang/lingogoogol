@@ -7,6 +7,10 @@ Everything stays on 127.0.0.1; no Google account or credential is involved.
 
 --client and --server take comma separated name=value pairs that are passed on
 to bench_pipeline.cpp and mock_google_h2.mjs.
+
+--crash upload=3,download=2 kills the client 3 s into the upload, starts it
+again, and kills it once more 2 s into the download. The last client has to
+finish with identical files.
 """
 import argparse
 import json
@@ -48,6 +52,11 @@ def sample_data(work, name):
         root.mkdir(parents=True)
         for index, size in enumerate((90, 40, 20)):
             (root / f"video{index}.bin").write_bytes(os.urandom(size * 1000 * 1000))
+    elif name == "huge":  # several index pages: one holds 187.5 MB
+        root.parent.mkdir(parents=True, exist_ok=True)
+        with open(root, "wb") as file:
+            for _ in range(400):
+                file.write(os.urandom(1000 * 1000))
     elif name == "small":
         rng = random.Random(7)
         for index in range(1500):
@@ -72,6 +81,7 @@ def main():
     parser.add_argument("--label", default="")
     parser.add_argument("--path", default="", help="extra directories for DLL lookup")
     parser.add_argument("--openssl", default="openssl")
+    parser.add_argument("--crash", default="")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
@@ -103,12 +113,18 @@ def main():
         for name, value in pairs(args.client):
             client += [f"--{name}", value]
         environment = dict(os.environ, PATH=args.path + os.pathsep + os.environ["PATH"])
-        result = subprocess.run(client, cwd=run, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        text = result.stdout.decode("utf-8", "replace")
+        text = ""
+        for crash in pairs(args.crash) + [None]:
+            extra = [f"--crash-{crash[0]}", crash[1]] if crash else []
+            result = subprocess.run(client + extra, cwd=run, env=environment, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT)
+            text += result.stdout.decode("utf-8", "replace")
+            if result.returncode != 77:
+                break
         (run / "client.log").write_text(text, encoding="utf-8")
         if args.verbose:
             print(text)
-        lines = [line for line in text.splitlines() if re.match(r"RESULT|VERIFY|BENCH", line)]
+        lines = [line for line in text.splitlines() if re.match(r"RESULT|VERIFY|BENCH|CRASH", line)]
         for line in lines or text.splitlines()[-5:]:
             print(f"{args.label or args.client}: {line}")
         for line in text.splitlines():
