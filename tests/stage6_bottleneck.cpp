@@ -1344,6 +1344,7 @@ namespace
         }
 
         // Scenario B: Unfinished multi-page folder (105 files, page 0 done, page 1 incomplete) in fresh session.
+        // The scheduler before the upload engine writes the checkpoint, and the engine takes it over.
         {
             test_hooks_reset_t reset_guard;
             temp_scope_t scope{ "stage6_ckpt_pages" };
@@ -1375,7 +1376,21 @@ namespace
                 state.m_session = session;
                 state.m_settings.batch_request = true;
                 state.m_settings.batch_size = 100;
-                begin_task(&state, session, "upload-folder", lgo::path_utf8(src_dir), "root-id");
+                state.m_upload_engine.reset();
+                auto old_journal = task_journal_t::create(nlohmann::json{
+                    { "kind", "upload-folder" },
+                    { "path", lgo::path_utf8(src_dir) },
+                    { "pos", "root-id" },
+                    { "account_path", session->account_path },
+                    { "account_email", session->address },
+                    { "account_namespace", session->storage_id },
+                    { "root_directory", lgo::path_utf8(scope.root / "roots") },
+                    { "root", session->root },
+                    { "routing", session->routing() },
+                    { "write_mode", "generated_post" },
+                    { "content_zstd", false }
+                });
+                begin_task(&state, session, "upload-folder", lgo::path_utf8(src_dir), "root-id", old_journal);
                 auto t = std::static_pointer_cast<upload_task_t>(state.m_task_list.front());
                 auto has_partial_pages = [&]
                 {

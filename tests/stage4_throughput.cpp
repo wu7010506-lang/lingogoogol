@@ -1222,20 +1222,26 @@ namespace
         std::puts("PASS: Boundary file sizes (0..8MiB) upload + download round-trip SHA-256 verified.");
     }
 
-    // 8. Crash-restart batch_size switching (100 -> 1 and 1 -> 100) without duplicate creates.
+    // 8. Crash-restart batch_size switching (100 -> 1 and 1 -> 100) without duplicate blobs.
+    // Requests whose outcome is unknown are sent again with the same ID. Drive answers
+    // 409 for those that exist, so the store must hold exactly the blobs of one upload.
     auto test_crash_restart_batch_size_switching(const std::string& pem) -> void
     {
         test_hooks_reset_t reset_guard;
         temp_scope_t scope{ "stage4_batch_switch" };
+        constexpr std::size_t bytes{ 2000000 };
+        constexpr std::size_t contents{ (bytes + content_size_max_base64 - 1) / content_size_max_base64 };
+        constexpr std::size_t chunks{ (contents + 99) / 100 };
+        constexpr std::size_t expected{ 1 + contents + chunks + 1 }; // folder root ... file blob
 
         {
             const auto dir_100_1 = scope.root / "s100_1";
             std::filesystem::create_directories(dir_100_1);
             std::filesystem::current_path(dir_100_1);
             mock_drive_state_t store;
-            const std::string data = make_deterministic_bytes(2000000, 0x44);
+            const std::string data = make_deterministic_bytes(bytes, 0x44);
             drive_upload_and_download_roundtrip(pem, dir_100_1, "sw1.bin", data, 100, 1, &store);
-            check(store.duplicate_creates.load() == 0, "100 -> 1 batch switch caused duplicate blob creates.");
+            check(store.files.size() == expected, "100 -> 1 batch switch left duplicate or orphaned blobs.");
             std::filesystem::current_path(scope.root);
         }
         {
@@ -1243,12 +1249,12 @@ namespace
             std::filesystem::create_directories(dir_1_100);
             std::filesystem::current_path(dir_1_100);
             mock_drive_state_t store;
-            const std::string data = make_deterministic_bytes(2000000, 0x55);
+            const std::string data = make_deterministic_bytes(bytes, 0x55);
             drive_upload_and_download_roundtrip(pem, dir_1_100, "sw2.bin", data, 1, 100, &store);
-            check(store.duplicate_creates.load() == 0, "1 -> 100 batch switch caused duplicate blob creates.");
+            check(store.files.size() == expected, "1 -> 100 batch switch left duplicate or orphaned blobs.");
             std::filesystem::current_path(scope.root);
         }
-        std::puts("PASS: Crash-restart batch_size switching (100->1, 1->100) without duplicate creates.");
+        std::puts("PASS: Crash-restart batch_size switching (100->1, 1->100) without duplicate blobs.");
     }
 
     // 9. Journal coalescing (4 events / 100ms) + snapshot compaction (threshold 64 + gap detection).

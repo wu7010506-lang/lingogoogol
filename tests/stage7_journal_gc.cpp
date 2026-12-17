@@ -723,6 +723,7 @@ namespace
         }
 
         // Part B: 105-chunk file triggers upload_chunk_load_begin + Tier 2 retirement for [0..99] before cover completes!
+        // Covers the scheduler that still finishes uploads older than pre-generated IDs.
         {
             test_hooks_reset_t reset_guard;
             temp_scope_t scope{ "stage7_early_load" };
@@ -786,6 +787,7 @@ namespace
             state.m_session = session;
             state.m_settings.batch_request = true;
             state.m_settings.batch_size = 100;
+            state.m_upload_engine.reset();
             task->m_state = &state;
             state.m_task_list.push_back(task);
             task->m_self_i = state.m_task_list.begin();

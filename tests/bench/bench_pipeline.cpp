@@ -104,7 +104,7 @@ namespace
     auto pump(load_state_t& state, const std::shared_ptr<load_task_t>& task, const options_t& options,
               const std::atomic_uint64_t& raw_bytes) -> result_t
     {
-        const auto workers = state.m_settings.worker_count;
+        const auto workers = state.m_request_slots.load();
         const auto frame = std::chrono::duration_cast<clock_type::duration>(
             std::chrono::duration<double>{1. / options.number("fps", 60)});
         const auto budget = std::chrono::duration_cast<clock_type::duration>(
@@ -252,6 +252,13 @@ int main(int argc, char** argv)
         state.m_settings.worker_count = options.count("workers", 128);
         state.m_settings.content_zstd = options.number("zstd", 1) != 0;
         state.m_settings.network_retries = -1;
+        state.m_request_slots = options.count("slots", transfer_slots(session.get(), state.m_settings));
+
+        // The application keeps this reserve filled all the time.
+        for (const auto limit = clock_type::now() + std::chrono::seconds{30};
+             clock_type::now() < limit && options.number("warm", 1) != 0 &&
+             std::ranges::any_of(queues, [](const auto& queue) { return queue->count() < 1000; });)
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
 
         begin_task(&state, session, std::filesystem::is_directory(source) ? "upload-folder" : "upload-file",
                    lgo::path_utf8(source), "root-id");
