@@ -109,6 +109,21 @@ export {
         }
     };
 
+    // One change set. Either all of it reaches the disk or none of it.
+    struct journal_change_t
+    {
+        std::vector<std::pair<std::string, nlohmann::json>> fields;
+        std::vector<std::pair<std::string, std::vector<std::string>>> allocations;
+        std::vector<std::string> confirmed_blobs;
+        std::vector<std::pair<std::string, nlohmann::json>> progress;
+        journal_retire_t retire;
+        auto empty() const -> bool
+        {
+            return fields.empty() && allocations.empty() && confirmed_blobs.empty() &&
+                   progress.empty() && retire.empty();
+        }
+    };
+
     // A task records its intent and ID reservations before remote mutations.
     // Successful responses are kept in task.data so a crash can replay the
     // scheduler without re-transferring completed content or duplicating IDs.
@@ -138,10 +153,32 @@ export {
         bool m_initial_saved{};
         bool m_finished{};
         bool m_dirty{};
+        // Disk writes run outside m_mutex, one ordered commit at a time. Callers that
+        // arrive meanwhile share the next commit instead of queueing one write each.
+        struct commit_t;
+        mutable std::condition_variable m_written;
+        bool m_writing{};
+        std::size_t m_side_writes{};
+        std::uint64_t m_change_seq{};
+        std::uint64_t m_durable_seq{};
+        std::uint64_t m_record_bytes{};
+        std::map<std::string, nlohmann::json> m_writing_progress{};
+        // Deferred changes never wait for m_mutex, so the GUI thread can report
+        // completions while a large snapshot is being written.
+        std::mutex m_inbox_mutex;
+        std::condition_variable_any m_inbox_ready;
+        std::vector<journal_change_t> m_inbox;
+        std::jthread m_flusher;
         auto has_pending_retire_locked() const -> bool;
-        auto compact_locked() -> void;
-        auto save_locked() -> void;
-        auto maybe_flush_locked() -> void;
+        auto has_pending_locked() const -> bool;
+        auto merge_locked(journal_change_t&& change) -> void;
+        auto drain_inbox_locked() -> void;
+        auto commit_begin_locked() -> commit_t;
+        auto commit_rollback_locked(commit_t& commit) -> void;
+        auto compact(std::unique_lock<std::mutex>& lock) -> void;
+        auto save(std::unique_lock<std::mutex>& lock) -> void;
+        auto maybe_flush(std::unique_lock<std::mutex>& lock) -> void;
+        auto flusher_run(std::stop_token stop) -> void;
 
       public:
         task_journal_t(std::filesystem::path path, nlohmann::json intent);
@@ -165,6 +202,14 @@ export {
         auto create_intent(std::string_view id) const -> std::optional<blob_create_verify_t>;
         auto has_restored_create_intent(std::string_view id) const -> bool;
         auto retire_coalesced(const journal_retire_t& retire) -> void;
+        // Returns once the change is durable; on failure none of it is kept.
+        auto apply(journal_change_t change) -> void;
+        // Returns at once. A background commit writes the change within a fraction
+        // of a second, and flush() writes it immediately. Readers see it afterwards.
+        auto apply_deferred(journal_change_t change) -> void;
+        auto allocation(std::string_view key) const -> std::optional<std::vector<std::string>>;
+        // Digests of all keys that have saved progress, to avoid probing for each.
+        auto saved_progress() const -> std::set<std::string>;
         auto compact_now() -> void;
         auto path() const -> const std::filesystem::path& { return m_path; }
         auto set(std::string key, nlohmann::json value) -> void;

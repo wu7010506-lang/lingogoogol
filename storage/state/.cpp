@@ -464,6 +464,11 @@ task_journal_t::task_journal_t(std::filesystem::path path, nlohmann::json intent
 }
 task_journal_t::~task_journal_t()
 {
+    if (m_flusher.joinable())
+    {
+        m_flusher.request_stop();
+        m_flusher.join();
+    }
     try { flush(); } catch (...) {}
 }
 auto task_journal_t::set_coalesce_policy(std::size_t max_events, std::chrono::milliseconds max_age) -> void
@@ -485,17 +490,25 @@ auto task_journal_t::has_pending_retire_locked() const -> bool
            !m_pending_retire_allocations.empty() || !m_pending_retire_routing.empty() ||
            !m_pending_retire_fields.empty();
 }
-auto task_journal_t::compact_locked() -> void
+auto task_journal_t::has_pending_locked() const -> bool
+{
+    return !m_initial_saved || m_dirty || !m_pending_progress.empty() || has_pending_retire_locked();
+}
+auto task_journal_t::compact(std::unique_lock<std::mutex>& lock) -> void
 {
     const bool had_last_seq = m_data.contains("last_seq");
     nlohmann::json prev_last_seq = had_last_seq ? m_data["last_seq"] : nlohmann::json{};
+    const auto sequence = m_next_record;
+    bool failed{};
+    m_writing = true;
     try
     {
-        m_data["last_seq"] = m_next_record;
-        storage_atomic_write(m_path / "state", m_data.dump());
-        m_snapshot_seq = m_next_record;
-        m_compaction_fail_streak = 0;
-        m_compaction_next_retry_seq = 0;
+        m_data["last_seq"] = sequence;
+        // Changes that are still pending may be part of the text. Their record is
+        // replayed on top of this snapshot, which sets or erases the same keys again.
+        const auto text = m_data.dump();
+        lock.unlock();
+        storage_atomic_write(m_path / "state", text);
         std::error_code ec;
         for (const auto& entry : std::filesystem::directory_iterator{m_path, ec})
         {
@@ -503,11 +516,21 @@ auto task_journal_t::compact_locked() -> void
             const auto stem = entry.path().stem().string();
             std::uint64_t seq{};
             const auto [end, err] = std::from_chars(stem.data(), stem.data() + stem.size(), seq);
-            if (err == std::errc{} && end == stem.data() + stem.size() && seq < m_snapshot_seq)
+            if (err == std::errc{} && end == stem.data() + stem.size() && seq < sequence)
                 std::filesystem::remove(entry.path(), ec);
         }
     }
-    catch (const std::exception&)
+    catch (const std::exception&) { failed = true; }
+    if (!lock.owns_lock()) lock.lock();
+    m_writing = false;
+    if (!failed)
+    {
+        m_snapshot_seq = sequence;
+        m_record_bytes = 0;
+        m_compaction_fail_streak = 0;
+        m_compaction_next_retry_seq = 0;
+    }
+    else
     {
         if (had_last_seq) m_data["last_seq"] = std::move(prev_last_seq);
         else m_data.erase("last_seq");
@@ -518,13 +541,20 @@ auto task_journal_t::compact_locked() -> void
         // .record is already durable; retry compaction on a later write.
         OutputDebugStringA("Journal compaction deferred; durable records retained.\n");
     }
+    m_written.notify_all();
 }
 auto task_journal_t::flush() -> void
 {
-    std::lock_guard lock{m_mutex};
-    if (m_finished) return;
-    if (!m_initial_saved || m_dirty || !m_pending_progress.empty() || has_pending_retire_locked())
-        save_locked();
+    std::unique_lock lock{m_mutex};
+    while (true)
+    {
+        drain_inbox_locked();
+        if (m_finished) return;
+        if (has_pending_locked()) return save(lock);
+        if (!m_writing) return;
+        // A failed commit hands its changes back; look again afterwards.
+        m_written.wait(lock, [this] { return !m_writing; });
+    }
 }
 auto task_journal_t::flush_count() const -> std::uint64_t
 {
@@ -536,165 +566,387 @@ auto task_journal_t::record_count_since_snapshot() const -> std::uint64_t
     std::lock_guard lock{m_mutex};
     return m_next_record - m_snapshot_seq;
 }
-auto task_journal_t::maybe_flush_locked() -> void
+auto task_journal_t::maybe_flush(std::unique_lock<std::mutex>& lock) -> void
 {
     const auto age = std::chrono::steady_clock::now() - m_last_flush;
     if (!m_initial_saved || m_coalesce_limit <= 1 ||
         m_coalesced_events >= m_coalesce_limit || age >= m_coalesce_window)
     {
-        save_locked();
+        save(lock);
     }
 }
-auto task_journal_t::save_locked() -> void
+
+namespace
 {
-    bool wrote{};
-    for (auto it = m_pending_progress.begin(); it != m_pending_progress.end();)
+    // Sections of m_data and of a record that map a key to one value.
+    constexpr std::array<std::array<std::string_view, 2>, 5> journal_sections{{
+        {"allocations", ""}, {"confirmed_blobs", ""}, {"create_intents", ""},
+        {"routing", "owners"}, {"routing", "kinds"}}};
+
+    auto section_find(nlohmann::json& root, std::string_view outer, std::string_view inner = {}) -> nlohmann::json*
     {
-        storage_atomic_write(m_path / (storage_digest(it->first) + ".progress"), it->second.dump());
-        it = m_pending_progress.erase(it);
-        wrote = true;
+        const auto found = root.find(outer);
+        if (found == root.end() || !found->is_object()) return nullptr;
+        if (inner.empty()) return &*found;
+        const auto nested = found->find(inner);
+        return nested == found->end() || !nested->is_object() ? nullptr : &*nested;
     }
+}
+
+struct task_journal_t::commit_t
+{
+    std::map<std::string, nlohmann::json> progress;
+    std::optional<nlohmann::json> record;
+    std::string state; // first snapshot, instead of a record
+    std::uint64_t upto{};
+    // Everything below restores the previous state when the write fails.
+    nlohmann::json pending = nlohmann::json::object();
+    struct removed_t { std::string outer, inner, key; nlohmann::json value; };
+    std::vector<removed_t> removed;
+    std::vector<std::string> removed_restored;
+    std::set<std::string> retire_intents, retire_confirmed, retire_allocations, retire_routing, retire_fields;
+};
+
+auto task_journal_t::commit_begin_locked() -> commit_t
+{
+    commit_t commit;
+    commit.upto = m_change_seq;
+    commit.progress.swap(m_pending_progress);
+    m_writing_progress = commit.progress;
     if (!m_initial_saved)
     {
         m_data["last_seq"] = m_snapshot_seq;
-        storage_atomic_write(m_path / "state", m_data.dump());
-        m_initial_saved = true;
-        wrote = true;
+        commit.state = m_data.dump();
+        commit.pending = std::exchange(m_pending, nlohmann::json::object());
+        m_dirty = false;
+        return commit;
     }
-    else if (m_dirty || has_pending_retire_locked())
-    {
-        std::vector<std::string> eff_intents;
-        if (!m_pending_retire_intents.empty())
-        {
-            const bool has_obj = m_data.contains("create_intents") && m_data.at("create_intents").is_object();
-            for (const auto& k : m_pending_retire_intents)
-                if ((has_obj && m_data.at("create_intents").contains(k)) || m_restored_intents.contains(k))
-                    eff_intents.push_back(k);
-        }
-        std::vector<std::string> eff_confirmed;
-        if (!m_pending_retire_confirmed.empty() &&
-            m_data.contains("confirmed_blobs") && m_data.at("confirmed_blobs").is_object())
-        {
-            const auto& obj = m_data.at("confirmed_blobs");
-            for (const auto& k : m_pending_retire_confirmed)
-                if (obj.contains(k)) eff_confirmed.push_back(k);
-        }
-        std::vector<std::string> eff_allocs;
-        if (!m_pending_retire_allocations.empty() &&
-            m_data.contains("allocations") && m_data.at("allocations").is_object())
-        {
-            const auto& obj = m_data.at("allocations");
-            for (const auto& k : m_pending_retire_allocations)
-                if (obj.contains(k)) eff_allocs.push_back(k);
-        }
-        std::vector<std::string> eff_routing;
-        if (!m_pending_retire_routing.empty() &&
-            m_data.contains("routing") && m_data.at("routing").is_object())
-        {
-            const auto& r = m_data.at("routing");
-            const bool has_owners = r.contains("owners") && r.at("owners").is_object();
-            const bool has_kinds = r.contains("kinds") && r.at("kinds").is_object();
-            for (const auto& k : m_pending_retire_routing)
-                if ((has_owners && r.at("owners").contains(k)) || (has_kinds && r.at("kinds").contains(k)))
-                    eff_routing.push_back(k);
-        }
-        std::vector<std::string> eff_fields;
-        if (!m_pending_retire_fields.empty() && m_data.is_object())
-        {
-            for (const auto& k : m_pending_retire_fields)
-                if (m_data.contains(k)) eff_fields.push_back(k);
-        }
+    if (!m_dirty && !has_pending_retire_locked()) return commit;
 
-        const bool any_retire = !eff_intents.empty() || !eff_confirmed.empty() ||
-                                !eff_allocs.empty() || !eff_routing.empty() || !eff_fields.empty();
-        if (!m_dirty && !any_retire)
+    commit.pending = std::exchange(m_pending, nlohmann::json::object());
+    commit.retire_intents.swap(m_pending_retire_intents);
+    commit.retire_confirmed.swap(m_pending_retire_confirmed);
+    commit.retire_allocations.swap(m_pending_retire_allocations);
+    commit.retire_routing.swap(m_pending_retire_routing);
+    commit.retire_fields.swap(m_pending_retire_fields);
+    const bool dirty = std::exchange(m_dirty, false);
+
+    auto record = commit.pending;
+    auto retired = nlohmann::json::object();
+    // Drop the value from memory and from the record itself. Only keys that an
+    // earlier record or snapshot may contain have to be listed as retired.
+    auto retire = [&](const std::set<std::string>& keys, std::string_view outer, std::string_view inner,
+                      std::string_view listed, bool unwritten_only_in_record)
+    {
+        auto* stored = section_find(m_data, outer, inner);
+        auto* fresh = section_find(record, outer, inner);
+        for (const auto& key : keys)
         {
-            m_pending_retire_intents.clear();
-            m_pending_retire_confirmed.clear();
-            m_pending_retire_allocations.clear();
-            m_pending_retire_routing.clear();
-            m_pending_retire_fields.clear();
-        }
-        else
-        {
-            nlohmann::json record = m_pending;
-            if (any_retire)
-            {
-                auto strip_keys = [](nlohmann::json& obj, const char* section, const std::vector<std::string>& keys)
+            const bool in_record = fresh && fresh->erase(key) != 0;
+            bool present{};
+            if (stored)
+                if (const auto found = stored->find(key); found != stored->end())
                 {
-                    if (keys.empty() || !obj.contains(section) || !obj.at(section).is_object())
-                        return;
-                    auto& sec = obj.at(section);
-                    for (const auto& k : keys) sec.erase(k);
-                    if (sec.empty()) obj.erase(section);
-                };
-                strip_keys(record, "create_intents", eff_intents);
-                strip_keys(record, "confirmed_blobs", eff_confirmed);
-                strip_keys(record, "allocations", eff_allocs);
-                strip_keys(record, "fields", eff_fields);
-                if (!eff_routing.empty() && record.contains("routing") && record.at("routing").is_object())
-                {
-                    strip_keys(record.at("routing"), "owners", eff_routing);
-                    strip_keys(record.at("routing"), "kinds", eff_routing);
-                    if (record.at("routing").empty()) record.erase("routing");
+                    commit.removed.push_back({std::string{outer}, std::string{inner}, key, std::move(*found)});
+                    stored->erase(found);
+                    present = true;
                 }
-                nlohmann::json retire_json = nlohmann::json::object();
-                if (!eff_intents.empty()) retire_json["create_intents"] = eff_intents;
-                if (!eff_confirmed.empty()) retire_json["confirmed_blobs"] = eff_confirmed;
-                if (!eff_allocs.empty()) retire_json["allocations"] = eff_allocs;
-                if (!eff_routing.empty()) retire_json["routing"] = eff_routing;
-                if (!eff_fields.empty()) retire_json["fields"] = eff_fields;
-                record["retire"] = std::move(retire_json);
+            if (outer == "create_intents" && m_restored_intents.erase(key))
+            {
+                commit.removed_restored.push_back(key);
+                present = true;
             }
+            if (present && !(unwritten_only_in_record && in_record))
+            {
+                auto& list = retired[listed];
+                if (list.empty() || list.back() != key) list.push_back(key);
+            }
+        }
+        if (fresh && fresh->empty())
+        {
+            if (inner.empty()) record.erase(outer);
+            else record.at(outer).erase(inner);
+        }
+    };
+    retire(commit.retire_intents, "create_intents", "", "create_intents", false);
+    retire(commit.retire_confirmed, "confirmed_blobs", "", "confirmed_blobs", true);
+    retire(commit.retire_allocations, "allocations", "", "allocations", false);
+    {
+        // One list covers both routing tables.
+        retire(commit.retire_routing, "routing", "owners", "owners", false);
+        retire(commit.retire_routing, "routing", "kinds", "kinds", false);
+        std::set<std::string> ids;
+        for (const auto* table : {"owners", "kinds"})
+            if (const auto found = retired.find(table); found != retired.end())
+            {
+                for (const auto& id : *found) ids.insert(id.get<std::string>());
+                retired.erase(found);
+            }
+        if (!ids.empty()) retired["routing"] = ids;
+        if (const auto found = record.find("routing"); found != record.end() && found->empty()) record.erase(found);
+    }
+    if (!commit.retire_fields.empty())
+    {
+        auto* fresh = section_find(record, "fields");
+        for (const auto& key : commit.retire_fields)
+        {
+            if (fresh) fresh->erase(key);
+            const auto found = m_data.find(key);
+            if (found == m_data.end()) continue;
+            commit.removed.push_back({{}, {}, key, std::move(*found)});
+            m_data.erase(found);
+            retired["fields"].push_back(key);
+        }
+        if (fresh && fresh->empty()) record.erase("fields");
+    }
+    if (!dirty && retired.empty()) return commit;
+    if (!retired.empty()) record["retire"] = std::move(retired);
+    commit.record = std::move(record);
+    return commit;
+}
+auto task_journal_t::commit_rollback_locked(commit_t& commit) -> void
+{
+    // Newer values and newer requests for the same key take precedence.
+    for (auto& [key, value] : commit.progress) m_pending_progress.try_emplace(key, std::move(value));
+    for (auto& item : commit.removed)
+    {
+        auto* target = &m_data;
+        if (!item.outer.empty()) target = &m_data[item.outer];
+        if (!item.inner.empty()) target = &(*target)[item.inner];
+        if (!target->contains(item.key)) (*target)[item.key] = std::move(item.value);
+    }
+    for (auto& key : commit.removed_restored) m_restored_intents.insert(std::move(key));
+    auto retire_again = [&](std::set<std::string>& target, std::set<std::string>& keys,
+                            std::string_view outer, std::string_view inner = {})
+    {
+        // A key that was set again in the meantime is in use and must stay.
+        if (const auto* renewed = section_find(m_pending, outer, inner))
+            std::erase_if(keys, [&](const auto& key) { return renewed->contains(key); });
+        target.merge(keys);
+    };
+    retire_again(m_pending_retire_intents, commit.retire_intents, "create_intents");
+    retire_again(m_pending_retire_confirmed, commit.retire_confirmed, "confirmed_blobs");
+    retire_again(m_pending_retire_allocations, commit.retire_allocations, "allocations");
+    retire_again(m_pending_retire_routing, commit.retire_routing, "routing", "owners");
+    retire_again(m_pending_retire_fields, commit.retire_fields, "fields");
+    auto merge = [&](std::string_view outer, std::string_view inner, const std::set<std::string>& retired)
+    {
+        auto* saved = section_find(commit.pending, outer, inner);
+        if (!saved) return;
+        auto& section = m_pending[std::string{outer}];
+        auto& target = inner.empty() ? section : section[std::string{inner}];
+        for (auto& [key, value] : saved->items())
+            if (!target.contains(key) && !retired.contains(key)) target[key] = value;
+        if (!target.empty()) m_dirty = true;
+    };
+    merge("fields", "", m_pending_retire_fields);
+    merge("allocations", "", m_pending_retire_allocations);
+    merge("confirmed_blobs", "", m_pending_retire_confirmed);
+    merge("create_intents", "", m_pending_retire_intents);
+    merge("routing", "owners", m_pending_retire_routing);
+    merge("routing", "kinds", m_pending_retire_routing);
+    if (!commit.pending.empty()) m_dirty = true;
+}
+auto task_journal_t::save(std::unique_lock<std::mutex>& lock) -> void
+{
+    const auto target = ++m_change_seq;
+    m_written.wait(lock, [this] { return !m_writing; });
+    // A commit that started after this change already carried it.
+    if (m_durable_seq >= target || m_finished) return;
+    drain_inbox_locked();
+    auto commit = commit_begin_locked();
+    const bool wrote = !commit.progress.empty() || !commit.state.empty() || commit.record;
+    if (wrote)
+    {
+        const auto sequence = m_next_record;
+        std::exception_ptr error;
+        std::size_t bytes{};
+        m_writing = true;
+        lock.unlock();
+        try
+        {
+            for (auto it = commit.progress.begin(); it != commit.progress.end(); it = commit.progress.erase(it))
+                storage_atomic_write(m_path / (storage_digest(it->first) + ".progress"), it->second.dump());
             // Persist only this change, never the accumulated entity/routing table.
             // Atomic files make interrupted writes ignorable (.tmp); the initial
             // intent plus the ordered records reconstruct the in-memory snapshot.
-            storage_atomic_write(m_path / std::format("{:020}.record", m_next_record), record.dump());
-            ++m_next_record;
-
-            if (!eff_intents.empty())
+            if (!commit.state.empty())
+                storage_atomic_write(m_path / "state", commit.state);
+            else if (commit.record)
             {
-                if (m_data.contains("create_intents") && m_data.at("create_intents").is_object())
-                    for (const auto& k : eff_intents) m_data["create_intents"].erase(k);
-                for (const auto& k : eff_intents) m_restored_intents.erase(k);
-            }
-            if (!eff_confirmed.empty() && m_data.contains("confirmed_blobs") && m_data.at("confirmed_blobs").is_object())
-                for (const auto& k : eff_confirmed) m_data["confirmed_blobs"].erase(k);
-            if (!eff_allocs.empty() && m_data.contains("allocations") && m_data.at("allocations").is_object())
-                for (const auto& k : eff_allocs) m_data["allocations"].erase(k);
-            if (!eff_routing.empty() && m_data.contains("routing") && m_data.at("routing").is_object())
-            {
-                if (m_data["routing"].contains("owners") && m_data["routing"]["owners"].is_object())
-                    for (const auto& k : eff_routing) m_data["routing"]["owners"].erase(k);
-                if (m_data["routing"].contains("kinds") && m_data["routing"]["kinds"].is_object())
-                    for (const auto& k : eff_routing) m_data["routing"]["kinds"].erase(k);
-            }
-            if (!eff_fields.empty() && m_data.is_object())
-                for (const auto& k : eff_fields) m_data.erase(k);
-
-            m_pending = nlohmann::json::object();
-            m_pending_retire_intents.clear();
-            m_pending_retire_confirmed.clear();
-            m_pending_retire_allocations.clear();
-            m_pending_retire_routing.clear();
-            m_pending_retire_fields.clear();
-            m_dirty = false;
-            wrote = true;
-            if (m_compaction_threshold > 0 && (m_next_record - m_snapshot_seq) >= m_compaction_threshold &&
-                m_next_record >= m_compaction_next_retry_seq)
-            {
-                compact_locked();
+                const auto text = commit.record->dump();
+                bytes = text.size();
+                storage_atomic_write(m_path / std::format("{:020}.record", sequence), text);
             }
         }
-    }
-    m_pending = nlohmann::json::object();
-    m_dirty = false;
-    if (wrote)
-    {
+        catch (...) { error = std::current_exception(); }
+        lock.lock();
+        m_writing = false;
+        m_writing_progress.clear();
+        if (error)
+        {
+            commit_rollback_locked(commit);
+            m_written.notify_all();
+            std::rethrow_exception(error);
+        }
+        if (!commit.state.empty()) m_initial_saved = true;
+        else if (commit.record)
+        {
+            ++m_next_record;
+            m_record_bytes += bytes;
+        }
         ++m_flush_count;
         m_coalesced_events = 0;
         m_last_flush = std::chrono::steady_clock::now();
     }
+    m_durable_seq = commit.upto;
+    m_written.notify_all();
+    constexpr std::uint64_t compaction_bytes{32ULL * 1024 * 1024};
+    const auto records = m_next_record - m_snapshot_seq;
+    if (commit.record && !m_finished && m_compaction_threshold > 0 &&
+        (records >= m_compaction_threshold || (records >= 64 && m_record_bytes >= compaction_bytes)) &&
+        m_next_record >= m_compaction_next_retry_seq)
+    {
+        compact(lock);
+    }
+}
+auto task_journal_t::merge_locked(journal_change_t&& change) -> void
+{
+    for (auto& [key, value] : change.fields)
+    {
+        m_pending_retire_fields.erase(key);
+        auto& stored = m_data[key];
+        if (stored == value) continue;
+        stored = value;
+        m_pending["fields"][key] = std::move(value);
+        m_dirty = true;
+    }
+    for (auto& [key, ids] : change.allocations)
+    {
+        m_pending_retire_allocations.erase(key);
+        m_data["allocations"][key] = ids;
+        m_pending["allocations"][key] = std::move(ids);
+        m_dirty = true;
+    }
+    if (!change.confirmed_blobs.empty())
+    {
+        auto& stored = m_data["confirmed_blobs"];
+        for (const auto& id : change.confirmed_blobs)
+        {
+            if (id.empty() || stored.contains(id)) continue;
+            stored[id] = true;
+            m_pending["confirmed_blobs"][id] = true;
+            m_dirty = true;
+        }
+    }
+    for (auto& [key, value] : change.progress) m_pending_progress.insert_or_assign(std::move(key), std::move(value));
+    auto retire = [](std::set<std::string>& target, std::vector<std::string>& keys)
+    {
+        for (auto& key : keys) if (!key.empty()) target.insert(std::move(key));
+    };
+    retire(m_pending_retire_intents, change.retire.create_intents);
+    retire(m_pending_retire_confirmed, change.retire.confirmed_blobs);
+    retire(m_pending_retire_allocations, change.retire.allocations);
+    retire(m_pending_retire_routing, change.retire.routing);
+    retire(m_pending_retire_fields, change.retire.fields);
+}
+auto task_journal_t::drain_inbox_locked() -> void
+{
+    std::vector<journal_change_t> changes;
+    {
+        std::lock_guard lock{m_inbox_mutex};
+        changes.swap(m_inbox);
+    }
+    if (m_finished) return;
+    for (auto& change : changes) merge_locked(std::move(change));
+}
+auto task_journal_t::apply(journal_change_t change) -> void
+{
+    std::unique_lock lock{m_mutex};
+    if (m_finished) throw std::runtime_error{"Task cancelled."};
+    // Only values that this call introduces are taken back if it cannot be saved.
+    std::vector<std::pair<std::string, std::optional<nlohmann::json>>> fields;
+    std::vector<std::string> allocations;
+    for (const auto& [key, value] : change.fields)
+    {
+        const auto found = m_data.find(key);
+        if (found == m_data.end()) fields.emplace_back(key, std::nullopt);
+        else if (*found != value) fields.emplace_back(key, *found);
+    }
+    for (const auto& [key, ids] : change.allocations)
+        if (!m_data.contains("allocations") || !m_data.at("allocations").contains(key)) allocations.push_back(key);
+    merge_locked(std::move(change));
+    if (!has_pending_locked()) return;
+    try { save(lock); }
+    catch (...)
+    {
+        if (auto* pending = section_find(m_pending, "fields"))
+            for (const auto& [key, previous] : fields) pending->erase(key);
+        for (auto& [key, previous] : fields)
+        {
+            if (previous) m_data[key] = std::move(*previous);
+            else m_data.erase(key);
+        }
+        for (auto* root : {&m_data, &m_pending})
+            if (auto* section = section_find(*root, "allocations"))
+                for (const auto& key : allocations) section->erase(key);
+        throw;
+    }
+}
+auto task_journal_t::apply_deferred(journal_change_t change) -> void
+{
+    if (change.empty()) return;
+    {
+        std::lock_guard lock{m_inbox_mutex};
+        m_inbox.push_back(std::move(change));
+        if (!m_flusher.joinable())
+            m_flusher = std::jthread{[this](std::stop_token stop) { flusher_run(stop); }};
+    }
+    m_inbox_ready.notify_one();
+}
+auto task_journal_t::flusher_run(std::stop_token stop) -> void
+{
+    using namespace std::chrono_literals;
+    while (!stop.stop_requested())
+    {
+        {
+            std::unique_lock inbox{m_inbox_mutex};
+            if (!m_inbox_ready.wait(inbox, stop, [this] { return !m_inbox.empty(); })) return;
+            // Completions arrive in bursts; let them share one record.
+            m_inbox_ready.wait_for(inbox, stop, 250ms, [] { return false; });
+        }
+        if (stop.stop_requested()) return; // The destructor writes what is left.
+        bool failed{};
+        try { flush(); }
+        catch (const std::exception&) { failed = true; }
+        if (!failed) continue;
+        // The changes stay pending. New ID reservations fail visibly meanwhile,
+        // so a full or missing disk stops the task instead of losing records.
+        std::unique_lock inbox{m_inbox_mutex};
+        m_inbox_ready.wait_for(inbox, stop, 2s, [] { return false; });
+        m_inbox.emplace_back();
+    }
+}
+auto task_journal_t::saved_progress() const -> std::set<std::string>
+{
+    std::set<std::string> result;
+    std::lock_guard lock{m_mutex};
+    if (m_finished) return result;
+    for (const auto* newer : {&m_pending_progress, &m_writing_progress})
+        for (const auto& [key, unused] : *newer) result.insert(storage_digest(key));
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator{m_path, ec})
+        if (entry.path().extension() == ".progress") result.insert(entry.path().stem().string());
+    return result;
+}
+auto task_journal_t::allocation(std::string_view key) const -> std::optional<std::vector<std::string>>
+{
+    std::lock_guard lock{m_mutex};
+    const auto entries = m_data.find("allocations");
+    if (entries == m_data.end()) return std::nullopt;
+    const auto found = entries->find(key);
+    if (found == entries->end()) return std::nullopt;
+    return found->get<std::vector<std::string>>();
 }
 auto task_journal_t::data() const -> nlohmann::json
 {
@@ -711,32 +963,42 @@ auto task_journal_t::progress(std::string_view key) const -> std::optional<nlohm
 {
     std::lock_guard lock{m_mutex};
     if (m_finished) return std::nullopt;
-    if (const auto pending = m_pending_progress.find(std::string{key}); pending != m_pending_progress.end())
-        return pending->second;
+    for (const auto* newer : {&m_pending_progress, &m_writing_progress})
+        if (const auto found = newer->find(std::string{key}); found != newer->end())
+            return found->second;
     const auto path=m_path/(storage_digest(key)+".progress");
     if (!std::filesystem::exists(path)) return std::nullopt;
     return nlohmann::json::parse(storage_read(path));
 }
 auto task_journal_t::progress(std::string_view key, const nlohmann::json& value) -> void
 {
-    std::lock_guard lock{m_mutex};
+    std::unique_lock lock{m_mutex};
+    m_written.wait(lock, [this] { return !m_writing; });
     if (m_finished) return;
-    storage_atomic_write(m_path/(storage_digest(key)+".progress"),value.dump());
+    m_writing = true;
+    lock.unlock();
+    std::exception_ptr error;
+    try { storage_atomic_write(m_path/(storage_digest(key)+".progress"),value.dump()); }
+    catch (...) { error = std::current_exception(); }
+    lock.lock();
+    m_writing = false;
+    m_written.notify_all();
+    if (error) std::rethrow_exception(error);
     m_pending_progress.erase(std::string{key});
     ++m_flush_count;
 }
 auto task_journal_t::progress_coalesced(std::string_view key, const nlohmann::json& value) -> void
 {
-    std::lock_guard lock{m_mutex};
+    std::unique_lock lock{m_mutex};
     if (m_finished) return;
     m_pending_progress.insert_or_assign(std::string{key}, value);
     ++m_coalesced_events;
-    maybe_flush_locked();
+    maybe_flush(lock);
 }
 auto task_journal_t::record_routing(const std::vector<std::string>& ids, const std::string& address,
                                    const std::string& type) -> void
 {
-    std::lock_guard lock{m_mutex};
+    std::unique_lock lock{m_mutex};
     if (m_finished) return;
     for (const auto& id : ids)
     {
@@ -751,11 +1013,11 @@ auto task_journal_t::record_routing(const std::vector<std::string>& ids, const s
             { kind=type; m_pending["routing"]["kinds"][id]=type; m_dirty=true; }
         }
     }
-    if (m_dirty) save_locked();
+    if (m_dirty) save(lock);
 }
 auto task_journal_t::confirm_blobs(const std::vector<std::string>& ids) -> void
 {
-    std::lock_guard lock{m_mutex};
+    std::unique_lock lock{m_mutex};
     if (m_finished || ids.empty()) return;
     std::vector<std::string> added;
     for (const auto& id : ids)
@@ -775,7 +1037,7 @@ auto task_journal_t::confirm_blobs(const std::vector<std::string>& ids) -> void
     }
     if (m_dirty)
     {
-        try { save_locked(); }
+        try { save(lock); }
         catch (...)
         {
             for (const auto& id : added)
@@ -794,7 +1056,7 @@ auto task_journal_t::confirm_blobs(const std::vector<std::string>& ids) -> void
 }
 auto task_journal_t::confirm_blobs_coalesced(const std::vector<std::string>& ids) -> void
 {
-    std::lock_guard lock{m_mutex};
+    std::unique_lock lock{m_mutex};
     if (m_finished || ids.empty()) return;
     for (const auto& id : ids)
     {
@@ -811,7 +1073,7 @@ auto task_journal_t::confirm_blobs_coalesced(const std::vector<std::string>& ids
         }
     }
     ++m_coalesced_events;
-    if (m_dirty) maybe_flush_locked();
+    if (m_dirty) maybe_flush(lock);
 }
 auto task_journal_t::is_blob_confirmed(std::string_view id) const -> bool
 {
@@ -822,7 +1084,7 @@ auto task_journal_t::is_blob_confirmed(std::string_view id) const -> bool
 }
 auto task_journal_t::record_create_intents(const std::vector<blob_create_verify_t>& intents) -> void
 {
-    std::lock_guard lock{m_mutex};
+    std::unique_lock lock{m_mutex};
     if (m_finished || intents.empty()) return;
     std::vector<std::pair<std::string, std::optional<nlohmann::json>>> previous;
     for (const auto& intent : intents)
@@ -856,7 +1118,7 @@ auto task_journal_t::record_create_intents(const std::vector<blob_create_verify_
     }
     if (m_dirty)
     {
-        try { save_locked(); }
+        try { save(lock); }
         catch (...)
         {
             for (const auto& [id, prev] : previous)
@@ -900,7 +1162,7 @@ auto task_journal_t::has_restored_create_intent(std::string_view id) const -> bo
 }
 auto task_journal_t::retire_coalesced(const journal_retire_t& retire) -> void
 {
-    std::lock_guard lock{m_mutex};
+    std::unique_lock lock{m_mutex};
     if (m_finished || retire.empty()) return;
     for (const auto& id : retire.create_intents)
         if (!id.empty()) m_pending_retire_intents.insert(id);
@@ -914,23 +1176,24 @@ auto task_journal_t::retire_coalesced(const journal_retire_t& retire) -> void
         if (!key.empty()) m_pending_retire_fields.insert(key);
     ++m_coalesced_events;
     if (has_pending_retire_locked())
-        maybe_flush_locked();
+        maybe_flush(lock);
 }
 auto task_journal_t::compact_now() -> void
 {
-    std::lock_guard lock{m_mutex};
+    std::unique_lock lock{m_mutex};
     if (m_finished) return;
-    if (!m_initial_saved || m_dirty || !m_pending_progress.empty() || has_pending_retire_locked())
-        save_locked();
-    if (m_initial_saved && m_next_record > m_snapshot_seq)
+    drain_inbox_locked();
+    if (has_pending_locked()) save(lock);
+    m_written.wait(lock, [this] { return !m_writing; });
+    if (!m_finished && m_initial_saved && m_next_record > m_snapshot_seq)
     {
         m_compaction_next_retry_seq = 0;
-        compact_locked();
+        compact(lock);
     }
 }
 auto task_journal_t::set(std::string key, nlohmann::json value) -> void
 {
-    std::lock_guard lock{m_mutex};
+    std::unique_lock lock{m_mutex};
     if (m_finished)
         return;
     m_pending_retire_fields.erase(key);
@@ -938,7 +1201,7 @@ auto task_journal_t::set(std::string key, nlohmann::json value) -> void
     if (found==m_data.end() || *found!=value)
     { m_pending["fields"][key]=value; m_data[std::move(key)] = std::move(value); m_dirty=true; }
     // A failed flush must remain dirty even if a retry supplies the same value.
-    if (m_dirty) save_locked();
+    if (m_dirty) save(lock);
 }
 auto task_journal_t::allocate(std::string key, std::size_t count,
                               const std::function<std::vector<std::string>(std::size_t)>& reserve,
@@ -997,7 +1260,7 @@ auto task_journal_t::allocate(std::string key, std::size_t count,
                 { stored=value; m_pending["routing"][kind][id]=value; m_dirty=true; }
             }
         }
-    if (m_dirty) save_locked();
+    if (m_dirty) save(lock);
     return result;
 }
 auto task_journal_t::response(std::string_view key) const -> std::optional<std::string>
@@ -1011,14 +1274,24 @@ auto task_journal_t::response(std::string_view key) const -> std::optional<std::
 }
 auto task_journal_t::response(std::string_view key, std::string_view value) -> void
 {
-    std::lock_guard lock{m_mutex};
+    std::unique_lock lock{m_mutex};
     if (m_finished)
         return;
-    storage_atomic_write(m_path / (std::string{key} + ".response"), value);
+    // Independent of the ordered commits; finish() waits for it.
+    ++m_side_writes;
+    lock.unlock();
+    std::exception_ptr error;
+    try { storage_atomic_write(m_path / (std::string{key} + ".response"), value); }
+    catch (...) { error = std::current_exception(); }
+    lock.lock();
+    --m_side_writes;
+    m_written.notify_all();
+    if (error) std::rethrow_exception(error);
 }
 auto task_journal_t::finish() -> void
 {
-    std::lock_guard lock{m_mutex};
+    std::unique_lock lock{m_mutex};
+    m_written.wait(lock, [this] { return !m_writing && !m_side_writes; });
     if (m_finished)
         return;
     update_index(m_path.filename().string(), false);
@@ -1043,8 +1316,8 @@ auto task_journal_t::create(nlohmann::json intent) -> std::shared_ptr<task_journ
                   std::to_string(++serial)};
     auto result{std::make_shared<task_journal_t>(std::filesystem::path{"task.data"} / id, std::move(intent))};
     {
-        std::lock_guard lock{result->m_mutex};
-        result->save_locked();
+        std::unique_lock lock{result->m_mutex};
+        result->save(lock);
     }
     update_index(id, true);
     return result;
