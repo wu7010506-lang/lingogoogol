@@ -195,6 +195,9 @@ export {
         auto progress(std::string_view key) const -> std::optional<nlohmann::json>;
         auto progress(std::string_view key, const nlohmann::json& value) -> void;
         auto progress_coalesced(std::string_view key, const nlohmann::json& value) -> void;
+        // Replaces saved progress that nothing depends on any more by something smaller.
+        // Fast, because it may get lost.
+        auto progress_shrink(std::string_view key, const nlohmann::json& value) -> void;
         auto record_routing(const std::vector<std::string>& ids, const std::string& address,
                             const std::string& type) -> void;
         auto confirm_blobs(const std::vector<std::string>& ids) -> void;

@@ -18,7 +18,8 @@ import storage.state;
 // memory, spreads it over all accounts and sends it in many small batches at once:
 //
 //   planner (one per task)   reserves IDs, hundreds per durable record
-//   builders (shared)        read, compress and encode content
+//   builders (shared)        read, compress and encode content; most of the time they wait
+//                            for the disk and for the virus scanner, which looks at every file
 //   GUI thread               hands finished requests to idle slots, counts results
 //
 // What is saved: IDs before they are used, and which chunks and pages of a file exist.
@@ -175,7 +176,7 @@ struct upload_engine_state_t
     auto start_locked() -> void
     {
         if (!builders.empty()) return;
-        const auto count = std::clamp(std::thread::hardware_concurrency() / 3, 2U, 6U);
+        const auto count = std::clamp(std::thread::hardware_concurrency() * 2 / 3, 4U, 12U);
         for (unsigned i{}; i < count; ++i)
             builders.emplace_back([this](std::stop_token stop) { build_loop(stop); });
     }
@@ -838,6 +839,11 @@ auto upload_run_t::build(build_t& job) -> void
         };
         verify();
         const json base{{"parent", chunk.id}, {"parent_account", chunk.address}};
+        // One read for all contents, which lie close together: each read may have to wait.
+        const auto [low, high] = std::ranges::minmax(job.contents);  // a resumed job is not sorted
+        const auto begin = low * content_span;
+        const auto block = source.read(chunk.index * chunk_span + begin,
+            std::min((high + 1) * content_span, chunk.size) - begin);
         while (next < job.contents.size())
         {
             if (cancelled) return;
@@ -845,7 +851,7 @@ auto upload_run_t::build(build_t& job) -> void
             if (done.size() == 2 * batch_parts && !deliver()) return;
             const std::uint64_t index{job.contents[next]};
             const auto size = std::min(content_span, chunk.size - index * content_span);
-            auto raw = source.read(chunk.index * chunk_span + index * content_span, size);
+            auto raw = block.substr(index * content_span - begin, size);
             auto name = base;
             const auto content = content_blob_encode(std::move(raw), zstd, name);
             object_t object{.chunk = shared, .index = index, .raw = static_cast<std::uint32_t>(size),

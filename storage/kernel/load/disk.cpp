@@ -78,7 +78,7 @@ auto disk_list(const std::filesystem::path& path) -> std::expected<std::vector<s
 source_file_t::source_file_t(const std::filesystem::path& path)
 : m_handle{CreateFileW(native_path(path).c_str(), GENERIC_READ,
                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                       FILE_FLAG_SEQUENTIAL_SCAN, nullptr)}
+                       0, nullptr)}  // several threads read different parts, so reading ahead is wasted
 {
     if (m_handle == INVALID_HANDLE_VALUE) throw source_error_t{GetLastError()};
 }

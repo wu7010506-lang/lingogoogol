@@ -36,6 +36,68 @@ namespace
         }
         return changed;
     }
+    // All contents exist, the chunk that lists them does not yet.
+    auto collect_chunk_transfer_retire(const upload_chunk_t& chunk, journal_retire_t& retire) -> void
+    {
+        retire.create_intents.append_range(chunk.m_content_id);
+        retire.confirmed_blobs.append_range(chunk.m_content_id);
+        retire.allocations.push_back("content:" + chunk.m_id);
+        retire.fields.push_back("owner:content:" + chunk.m_id);
+        // Keep chunk.m_content_id[0] in routing until chunk_load_begin finishes linking it.
+        retire.routing.append_range(chunk.m_content_id | std::views::drop(1));
+    }
+    auto collect_finished_retire(upload_file_t& file, journal_retire_t& retire) -> void
+    {
+        for (std::size_t ci{}; ci < file.m_chunk_arr.size(); ++ci)
+        {
+            const auto& c = file.m_chunk_arr[ci];
+            retire.create_intents.push_back(c.m_id);
+            retire.confirmed_blobs.push_back(c.m_id);
+            retire.routing.push_back(c.m_id);
+            const auto offset = static_cast<std::uint64_t>(ci) * content_size_max_base64 * 100;
+            retire.allocations.push_back("chunk:" + file.m_main_id + ":" + std::to_string(offset));
+            if (ci % 100 == 0)
+                retire.fields.push_back("owner:chunk-group:" + file.m_main_id + ":" + std::to_string(ci / 100));
+            retire.allocations.push_back("content:" + c.m_id);
+            retire.fields.push_back("owner:content:" + c.m_id);
+            for (auto* list : {&retire.create_intents, &retire.confirmed_blobs, &retire.routing})
+                list->append_range(c.m_content_id);
+        }
+        for (const auto& p : file.m_pages)
+        {
+            retire.create_intents.push_back(p.id);
+            retire.confirmed_blobs.push_back(p.id);
+            retire.allocations.push_back("file-page:" + p.id);
+            retire.fields.push_back("owner:file-page:" + p.id);
+            if (p.id != file.m_main_id)
+                retire.routing.push_back(p.id);
+        }
+        file.m_retired = true;
+        file.m_chunk_arr.clear();
+        file.m_chunk_arr.shrink_to_fit();
+        file.m_pages.clear();
+        file.m_pages.shrink_to_fit();
+        file.m_file_load_begin_progress = 0;
+        file.m_file_load_end_progress = 0;
+        file.m_chunk_load_begin_progress = 0;
+        file.m_chunk_load_end_progress = 0;
+        file.m_chunk_transfer_end_progress = 0;
+    }
+    auto collect_finished_retire(upload_folder_t& folder, journal_retire_t& retire) -> void
+    {
+        for (const auto& p : folder.m_pages)
+        {
+            retire.create_intents.push_back(p.id);
+            retire.confirmed_blobs.push_back(p.id);
+            retire.allocations.push_back("folder-page:" + p.id);
+            retire.fields.push_back("owner:folder-page:" + p.id);
+            if (p.id != folder.m_main_id)
+                retire.routing.push_back(p.id);
+        }
+        folder.m_retired = true;
+        folder.m_pages.clear();
+        folder.m_pages.shrink_to_fit();
+    }
     auto pages_save(const std::vector<upload_page_t>& pages) -> json
     {
         auto result=json::array();
@@ -209,13 +271,7 @@ auto upload_retire_chunk_after_transfer(upload_file_t& file, std::size_t chunk_i
     if (!chunk.m_transfer_end || chunk.m_content_id.empty())
         return false;
     journal_retire_t r;
-    r.create_intents = chunk.m_content_id;
-    r.confirmed_blobs = chunk.m_content_id;
-    r.allocations.push_back("content:" + chunk.m_id);
-    r.fields.push_back("owner:content:" + chunk.m_id);
-    // Keep chunk.m_content_id[0] in routing until chunk_load_begin finishes linking it.
-    for (std::size_t i{ 1 }; i < chunk.m_content_id.size(); ++i)
-        r.routing.push_back(chunk.m_content_id[i]);
+    collect_chunk_transfer_retire(chunk, r);
     if (chunk.m_load_end)
     {
         r.routing.push_back(chunk.m_content_id.front());
@@ -263,44 +319,7 @@ auto upload_retire_finished_file(upload_file_t& file) -> bool
     if (file.m_retired || !upload_finished(file))
         return false;
     journal_retire_t r;
-    for (std::size_t ci{}; ci < file.m_chunk_arr.size(); ++ci)
-    {
-        const auto& c = file.m_chunk_arr[ci];
-        r.create_intents.push_back(c.m_id);
-        r.confirmed_blobs.push_back(c.m_id);
-        r.routing.push_back(c.m_id);
-        const auto offset = static_cast<std::uint64_t>(ci) * content_size_max_base64 * 100;
-        r.allocations.push_back("chunk:" + file.m_main_id + ":" + std::to_string(offset));
-        if (ci % 100 == 0)
-            r.fields.push_back("owner:chunk-group:" + file.m_main_id + ":" + std::to_string(ci / 100));
-        r.allocations.push_back("content:" + c.m_id);
-        r.fields.push_back("owner:content:" + c.m_id);
-        for (const auto& cid : c.m_content_id)
-        {
-            r.create_intents.push_back(cid);
-            r.confirmed_blobs.push_back(cid);
-            r.routing.push_back(cid);
-        }
-    }
-    for (const auto& p : file.m_pages)
-    {
-        r.create_intents.push_back(p.id);
-        r.confirmed_blobs.push_back(p.id);
-        r.allocations.push_back("file-page:" + p.id);
-        r.fields.push_back("owner:file-page:" + p.id);
-        if (p.id != file.m_main_id)
-            r.routing.push_back(p.id);
-    }
-    file.m_retired = true;
-    file.m_chunk_arr.clear();
-    file.m_chunk_arr.shrink_to_fit();
-    file.m_pages.clear();
-    file.m_pages.shrink_to_fit();
-    file.m_file_load_begin_progress = 0;
-    file.m_file_load_end_progress = 0;
-    file.m_chunk_load_begin_progress = 0;
-    file.m_chunk_load_end_progress = 0;
-    file.m_chunk_transfer_end_progress = 0;
+    collect_finished_retire(file, r);
     upload_progress_save(file);
     if (file.m_task && file.m_task->m_journal && !r.empty())
         file.m_task->m_journal->retire_coalesced(r);
@@ -313,18 +332,7 @@ auto upload_retire_finished_folder(upload_folder_t& folder) -> bool
     if (folder.m_retired || !upload_finished(folder))
         return false;
     journal_retire_t r;
-    for (const auto& p : folder.m_pages)
-    {
-        r.create_intents.push_back(p.id);
-        r.confirmed_blobs.push_back(p.id);
-        r.allocations.push_back("folder-page:" + p.id);
-        r.fields.push_back("owner:folder-page:" + p.id);
-        if (p.id != folder.m_main_id)
-            r.routing.push_back(p.id);
-    }
-    folder.m_retired = true;
-    folder.m_pages.clear();
-    folder.m_pages.shrink_to_fit();
+    collect_finished_retire(folder, r);
     upload_progress_save(folder, true);
     if (folder.m_task && folder.m_task->m_journal && !r.empty())
         folder.m_task->m_journal->retire_coalesced(r);
@@ -349,34 +357,52 @@ auto upload_progress_ready(upload_task_t& task) -> void
         }
     if (task.m_journal)
     {
-        bool any_retired{};
+        // All of it in one write. An old task has thousands of finished files, and a
+        // full disk needs a tenth of a second for each write that has to be durable.
+        journal_change_t change;
+        // The engine has marked what is finished as "done:" in the journal, which outranks
+        // the progress files. They only have to become small.
+        const bool marked{upload_engine_t::handles(task)};
+        std::vector<const upload_entity_t*> finished;
         for (const auto& entity : task.m_entity_arr)
         {
-            if (auto* file = dynamic_cast<upload_file_t*>(entity.get()))
+            bool save{};
+            auto* file = dynamic_cast<upload_file_t*>(entity.get());
+            if (auto* folder = dynamic_cast<upload_folder_t*>(entity.get()))
             {
-                if (upload_finished(*file))
-                {
-                    any_retired |= upload_retire_finished_file(*file);
-                }
-                else
-                {
-                    for (std::size_t ci{}; ci < file->m_chunk_arr.size(); ++ci)
-                    {
-                        if (file->m_chunk_arr[ci].m_transfer_end && file->m_chunk_arr[ci].m_load_end)
-                            any_retired |= upload_retire_chunk_after_load(*file, ci);
-                        else if (file->m_chunk_arr[ci].m_transfer_end)
-                            any_retired |= upload_retire_chunk_after_transfer(*file, ci);
-                    }
-                }
+                if (folder->m_retired || !upload_finished(*folder)) continue;
+                collect_finished_retire(*folder, change.retire);
+                finished.push_back(folder);
+                save = !marked;
             }
-            else if (auto* folder = dynamic_cast<upload_folder_t*>(entity.get()))
+            else if (upload_finished(*file))
             {
-                if (upload_finished(*folder))
-                    any_retired |= upload_retire_finished_folder(*folder);
+                if (file->m_retired) continue;
+                collect_finished_retire(*file, change.retire);
+                finished.push_back(file);
+                save = !marked;
             }
+            else
+                for (auto& chunk : file->m_chunk_arr)
+                {
+                    const bool listed{!chunk.m_content_id.empty()};
+                    if (!chunk.m_transfer_end) continue;
+                    if (chunk.m_load_end) collect_chunk_load_retire(chunk, change.retire);
+                    else if (listed) collect_chunk_transfer_retire(chunk, change.retire);
+                    save |= listed && chunk.m_content_id.empty();
+                }
+            if (save) change.progress.emplace_back("upload:" + entity->m_path_local, upload_progress_state(*entity));
         }
-        if (any_retired)
+        if (!change.empty())
+        {
+            const auto routing = change.retire.routing;
+            task.m_journal->apply(std::move(change));
+            if (task.m_session) task.m_session->forget(routing);
             task.m_journal->compact_now();
+            if (marked)
+                for (const auto* entity : finished)
+                    task.m_journal->progress_shrink("upload:" + entity->m_path_local, upload_progress_state(*entity));
+        }
     }
     task.m_begin_progress=std::ranges::find_if(task.m_entity_arr,[](const auto& e) { return !upload_finished(*e); });
     task.m_end_progress=task.m_begin_progress;

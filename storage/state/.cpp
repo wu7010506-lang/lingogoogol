@@ -1004,6 +1004,14 @@ auto task_journal_t::progress_coalesced(std::string_view key, const nlohmann::js
     ++m_coalesced_events;
     maybe_flush(lock);
 }
+auto task_journal_t::progress_shrink(std::string_view key, const nlohmann::json& value) -> void
+{
+    std::unique_lock lock{m_mutex};
+    m_written.wait(lock, [this] { return !m_writing; });
+    if (m_finished) return;
+    std::ofstream file{m_path / (storage_digest(key) + ".progress"), std::ios::binary};
+    file << value.dump();
+}
 auto task_journal_t::record_routing(const std::vector<std::string>& ids, const std::string& address,
                                    const std::string& type) -> void
 {

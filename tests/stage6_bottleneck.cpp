@@ -371,6 +371,7 @@ namespace
         std::condition_variable gate_cv;
         std::atomic_bool gate_open{ true };
         std::atomic_uint64_t gated_hits{};
+        std::atomic_uint64_t gated_creates{}; // also those after the gate opened
         std::string gated_desc_prefix;
         std::string gated_desc_substr;
         std::atomic_bool fail_blank_legacy_create{ false };
@@ -416,9 +417,11 @@ namespace
                             if (!store.fail_desc_prefix.empty() && desc.starts_with(store.fail_desc_prefix))
                                 return { 400, R"({"error":{"errors":[{"reason":"badRequest"}]}})" };
                         }
-                        if (!store.gate_open.load() &&
-                            ((!store.gated_desc_prefix.empty() && desc.starts_with(store.gated_desc_prefix)) ||
-                             (!store.gated_desc_substr.empty() && desc.find(store.gated_desc_substr) != std::string::npos)))
+                        const bool gated =
+                            (!store.gated_desc_prefix.empty() && desc.starts_with(store.gated_desc_prefix)) ||
+                            (!store.gated_desc_substr.empty() && desc.find(store.gated_desc_substr) != std::string::npos);
+                        if (gated) store.gated_creates.fetch_add(1);
+                        if (gated && !store.gate_open.load())
                         {
                             store.gated_hits.fetch_add(1);
                             std::unique_lock lk{ store.gate_mu };
@@ -501,7 +504,7 @@ namespace
                 const auto body = hdr_end == std::string::npos ? std::string{} : raw.substr(hdr_end + 4);
                 const auto [st, b] = handle_single(method, target, body);
                 return { st, st < 300 ? "OK" : "Err", {}, b };
-            }, 16);
+            }, 40); // one for each of the 32 connections, or the others would wait unanswered
     }
 
     // 1. Capacity-normalized project routing (1:29, 2:2, heterogeneous units, cooldown, uint64_t overflow safety).
@@ -869,7 +872,15 @@ namespace
         check(upload_task->m_result == task_result_t::completed, "Folder upload did not complete.");
         check(store.root_patch_calls.load() == 1,
               "Root publication ran != 1 time (" + std::to_string(store.root_patch_calls.load()) + ").");
-        check(store.duplicate_creates.load() == 0, "Unexpected duplicate blob creates.");
+        // What the gate held back may be sent again, at most ten creates at a time, and is refused
+        // because the IDs exist. Nothing else may be sent twice, and nothing may exist twice.
+        check(store.duplicate_creates.load() <= 10 * (store.gated_creates.load() - 1), "Unexpected duplicate blob creates.");
+        {
+            constexpr std::size_t folder_pages{ 3 + 1 }; // a full page of 100 entries has a next one
+            constexpr std::size_t files{ 4 + 21 + 100 }, chunks{ files - 1 }, contents{ files - 2 + 3 };
+            std::lock_guard lk{ store.mu };
+            check(store.files.size() == 1 + folder_pages + files + chunks + contents, "The upload left duplicate or orphaned blobs.");
+        }
 
         // Download roundtrip and verify boundary payloads.
         std::string uploaded_folder_id;
