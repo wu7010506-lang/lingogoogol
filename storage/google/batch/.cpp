@@ -50,6 +50,16 @@ namespace
         return verb == "POST" || verb == "PATCH" || verb == "DELETE" ? 50 : 5;
     }
 
+    // The same rule as for a single request in storage/google/easy/.cpp: a 403
+    // rateLimitExceeded is Drive's limit for the one user that was refused ("The user
+    // has reached Google Drive API's maximum request rate"); only the project's quota
+    // holds back all of its accounts.
+    auto rate_limit_project_wide(long status, std::string_view reason) -> bool
+    {
+        return (status == 429 && (reason.empty() || reason == "rateLimitExceeded")) ||
+               reason == "dailyLimitExceeded" || reason == "sharingRateLimitExceeded";
+    }
+
     auto class_priority(http_error_class_t cls) -> int
     {
         switch (cls)
@@ -593,11 +603,8 @@ auto google_batch_t::parse() -> void
         else if (cls == http_error_class_t::rate_limited)
         {
             m_had_rate_limit = true;
-            if (reason == "rateLimitExceeded" || reason == "dailyLimitExceeded" ||
-                reason == "sharingRateLimitExceeded" || (code == 429 && reason.empty()))
-            {
+            if (rate_limit_project_wide(code, reason))
                 m_had_project_rate_limit = true;
-            }
         }
         else if (cls == http_error_class_t::quota_exhausted)
         {

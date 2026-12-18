@@ -328,6 +328,76 @@ namespace
                   "failure_reason leaked secret payload.");
         }
 
+        // A direct 403 rateLimitExceeded slows down only the account that was refused:
+        // it is Drive's limit for one user, not the project's quota.
+        {
+            google_rate_limiter_t own;
+            google_easy_t easy;
+            easy.set_rate_limiter(&own);
+            easy.m_account_context = account;
+            easy.host_set(server.base_url());
+            easy.path_set("/drive/v3/direct");
+            easy.method_post("x");
+            easy.run_try();
+            easy.release_dispatch_slot(false, true);
+            const google_rate_limiter_t::config_t defaults{};
+            check(own.account_window("privacy@proj-p.iam.gserviceaccount.com") == defaults.sa_init / 2,
+                  "Direct 403 rateLimitExceeded did not shrink the refused account's window.");
+            check(own.project_window("proj-p.iam.gserviceaccount.com") == defaults.proj_init,
+                  "Direct 403 rateLimitExceeded of one account shrank the whole project's window.");
+            check(!own.health("proj-p.iam.gserviceaccount.com", "other@proj-p.iam.gserviceaccount.com").in_cooldown,
+                  "Direct 403 rateLimitExceeded of one account put the project in cooldown.");
+        }
+
+        // An account that is refused again once its wait is over waits twice as long,
+        // up to 32 s and a quarter more; one accepted request starts it again at 1 s.
+        {
+            std::atomic_int64_t now_ms{ 0 };
+            google_rate_limiter_t own;
+            own.set_clock_for_test([&] { return std::chrono::steady_clock::time_point{} + std::chrono::milliseconds{ now_ms.load() }; });
+            const std::string proj{ "proj-b.iam.gserviceaccount.com" };
+            const std::string sa{ "b1@proj-b.iam.gserviceaccount.com" }, other{ "b2@proj-b.iam.gserviceaccount.com" };
+            const auto remaining = [&] { return own.health(proj, sa).cooldown_remaining.count(); };
+            own.record_rate_limit(proj, sa, std::chrono::seconds{ 0 });
+            check(remaining() == 1000, std::format("The first refusal waited {} ms instead of 1 s.", remaining()));
+            now_ms = 500;   // a request that was sent before the wait began
+            own.record_rate_limit(proj, sa, std::chrono::seconds{ 0 });
+            check(remaining() == 1000 && own.health(proj, sa).refusals == 1,
+                  "A refusal during the wait did not hold it for one more second, or counted as another one.");
+            std::int64_t expected{ 2000 };
+            for (int refusal{ 2 }; refusal <= 8; ++refusal)
+            {
+                now_ms += remaining();
+                own.record_rate_limit(proj, sa, std::chrono::seconds{ 0 });
+                check(remaining() >= expected && remaining() <= expected + expected / 4,
+                      std::format("Refusal {} in a row waited {} ms, expected {} ms.", refusal, remaining(), expected));
+                expected = std::min<std::int64_t>(expected * 2, 32000);
+            }
+            check(!own.health(proj, other).in_cooldown, "Backing off one account held back the other of its project.");
+            now_ms += remaining();
+            own.record_success(proj, sa);
+            check(own.health(proj, sa).refusals == 0, "An accepted request did not end the refusals in a row.");
+            own.record_rate_limit(proj, sa, std::chrono::seconds{ 0 });
+            check(remaining() == 1000, "After an accepted request the next refusal did not wait 1 s.");
+            now_ms += remaining();
+            own.record_rate_limit(proj, sa, std::chrono::seconds{ 7 });
+            check(remaining() == 7000, "A longer Retry-After did not win over the backoff.");
+
+            // The setting from before 2026-12-18, kept for measurements: one second each
+            // time, and the whole project waits.
+            google_rate_limiter_t::config_t old{};
+            old.backoff_max = std::chrono::milliseconds{ 1000 };
+            old.account_limit_holds_project = true;
+            own.configure(old);
+            for (int refusal{ 1 }; refusal <= 3; ++refusal)
+            {
+                now_ms += remaining();
+                own.record_rate_limit(proj, sa, std::chrono::seconds{ 0 });
+                check(remaining() == 1000, std::format("The old setting waited {} ms instead of 1 s.", remaining()));
+            }
+            check(own.health(proj, other).in_cooldown, "The old setting did not hold back the whole project.");
+        }
+
         // Mixed batch: outer 200, inner 200 + 403 (retry-after: 3) + 503 -> resume() omits part 0 and succeeds.
         {
             google_batch_t batch;
@@ -799,7 +869,7 @@ namespace
         std::atomic_int oauth_mode{ 0 }; // 0=ok, 1=429 then 503 then ok, 2=hang/503 always
         std::atomic_size_t drive_calls{ 0 };
         std::atomic_size_t batch_calls{ 0 };
-        std::atomic_int api_mode{ 0 }; // 0=403 authError->200, 1=batch(400+429), 2=about hang/503
+        std::atomic_int api_mode{ 0 }; // 0=403 authError->200, 1=batch(400+429), 2=about hang/503, 3=batch(200+403 rateLimitExceeded)
 
         loopback_server_t server{ [&](const std::string&, const std::string& target, const std::string& raw)
             -> loopback_server_t::response_t
@@ -870,6 +940,18 @@ namespace
                     std::string body =
                         "--" + boundary + "\r\nContent-Type: application/http\r\nContent-ID: response-0\r\n\r\n"
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"id\":\"ok\"}\r\n"
+                        "--" + boundary + "--\r\n";
+                    return { 200, "OK", {{"Content-Type", "multipart/mixed; boundary=" + boundary}}, body };
+                }
+                if (api_mode.load() == 3)
+                {
+                    // part 0 = 200, part 1 = 403 rateLimitExceeded (one account's limit)
+                    std::string body =
+                        "--" + boundary + "\r\nContent-Type: application/http\r\nContent-ID: response-0\r\n\r\n"
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"id\":\"p0\"}\r\n"
+                        "--" + boundary + "\r\nContent-Type: application/http\r\nContent-ID: response-1\r\n\r\n"
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n"
+                        "{\"error\":{\"errors\":[{\"reason\":\"rateLimitExceeded\"}]}}\r\n"
                         "--" + boundary + "--\r\n";
                     return { 200, "OK", {{"Content-Type", "multipart/mixed; boundary=" + boundary}}, body };
                 }
@@ -967,6 +1049,43 @@ namespace
                   "Concurrent 400+429 batch failed to shrink SA window.");
             check(limiter.project_window("proj-aimd.iam.gserviceaccount.com") == 6,
                   "Concurrent 400+429 batch failed to shrink project window for rateLimitExceeded.");
+            account->stop();
+        }
+
+        // 2b. A 403 rateLimitExceeded part slows down only the account that was refused.
+        {
+            api_mode.store(3);
+            google_rate_limiter_t::config_t cfg{};
+            cfg.sa_init = 8;
+            cfg.sa_min = 1;
+            cfg.proj_init = 12;
+            cfg.proj_min = 2;
+            google_rate_limiter_t limiter{ cfg };
+            auto account = std::make_shared<google_account_t>("p1-user@proj-user.iam.gserviceaccount.com", pem);
+            google_batch_t batch;
+            batch.set_rate_limiter(&limiter);
+            batch.m_account_context = account;
+            batch.host_set(server.base_url());
+            batch.path_set("/drive/v3");
+            for (int i = 0; i < 2; ++i)
+            {
+                auto& p = batch.request_add_handle();
+                p.path_set("/drive/v3/files/u" + std::to_string(i));
+                p.method_set("GET");
+            }
+            batch.method_post();
+            batch.run_try();
+            batch.release_dispatch_slot(batch.valid(), true);
+            check(batch.error_class() == http_error_class_t::rate_limited,
+                  "200+403 rateLimitExceeded batch should be rate_limited.");
+            check(limiter.account_window("p1-user@proj-user.iam.gserviceaccount.com") == 4,
+                  "403 rateLimitExceeded did not shrink the refused account's window.");
+            check(limiter.project_window("proj-user.iam.gserviceaccount.com") == 12,
+                  "403 rateLimitExceeded of one account shrank the whole project's window.");
+            check(!limiter.health("proj-user.iam.gserviceaccount.com", "p2-user@proj-user.iam.gserviceaccount.com").in_cooldown,
+                  "403 rateLimitExceeded of one account put the other accounts of the project in cooldown.");
+            check(limiter.health("proj-user.iam.gserviceaccount.com", "p1-user@proj-user.iam.gserviceaccount.com").in_cooldown,
+                  "403 rateLimitExceeded did not put the refused account in cooldown.");
             account->stop();
         }
 

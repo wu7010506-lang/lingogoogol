@@ -77,6 +77,38 @@ auto classify_google_http(long status, std::string_view reason, bool allow_missi
     return http_error_class_t::transient_server;
 }
 
+namespace
+{
+    // Whether a rate limit holds back every account of the project rather than only
+    // the account that was refused. A 403 rateLimitExceeded is Drive's own limit for
+    // one user: "The user has reached Google Drive API's maximum request rate."
+    // Holding back the whole project for it kept all of its accounts slow: on a long
+    // upload a few refusals per second, about 2-4 % of the requests, cut the speed
+    // from 9 MB/s to 1-2 MB/s for ten minutes at a time. storage/google/batch/.cpp
+    // applies the same rule to the parts of a batch.
+    auto rate_limit_project_wide(long status, std::string_view reason) -> bool
+    {
+        return (status == 429 && (reason.empty() || reason == "rateLimitExceeded")) ||
+               reason == "dailyLimitExceeded" || reason == "sharingRateLimitExceeded";
+    }
+
+    // How long to hold back after the given number of refusals in a row: 1, 2, 4 ...
+    // seconds, at most `limit`. Accounts that were refused together would all try
+    // again at the same moment, so from the second refusal on each waits up to a
+    // quarter longer, depending on its name. With a limit of one second every
+    // refusal waits exactly one second.
+    auto backoff_wait(std::size_t refusals, std::string_view key, std::chrono::milliseconds limit)
+        -> std::chrono::milliseconds
+    {
+        constexpr std::chrono::milliseconds first{ 1000 };
+        if (limit <= first || refusals <= 1) return first;
+        auto wait = first;
+        for (std::size_t n{ 1 }; n < refusals && wait < limit; ++n) wait *= 2;
+        wait = std::min(wait, limit);
+        return wait + wait * static_cast<long long>(std::hash<std::string_view>{}(key) % 251) / 1000;
+    }
+}
+
 auto verify_create_2xx_id(std::string_view body, std::string_view expected_id) -> bool
 {
     const auto data = nlohmann::json::parse(body, nullptr, false);
@@ -155,6 +187,12 @@ auto google_rate_limiter_t::set_clock_for_test(
     m_clock = std::move(clock_fn);
 }
 
+auto google_rate_limiter_t::configure(config_t config) -> void
+{
+    std::lock_guard lock{ m_mutex };
+    m_config = config;
+}
+
 auto google_rate_limiter_t::now_locked() const -> std::chrono::steady_clock::time_point
 {
     return m_clock ? m_clock() : std::chrono::steady_clock::now();
@@ -203,6 +241,7 @@ auto google_rate_limiter_t::record_success(const std::string& project, const std
     auto reward = [](bucket_t& bucket, std::size_t init_win, std::size_t max_win, bool clear_quota)
     {
         if (bucket.window == 0) bucket.window = init_win;
+        bucket.refusals = 0;
         bucket.auth_degraded_until = {};
         if (clear_quota) bucket.quota_exhausted_until = {};
         // Slow start: until the first limit is seen, a window that is really in
@@ -230,8 +269,7 @@ auto google_rate_limiter_t::record_rate_limit(const std::string& project, const 
 {
     std::lock_guard lock{ m_mutex };
     const auto now = now_locked();
-    const auto cooldown = std::max(std::chrono::seconds{ 1 }, retry_after);
-    auto penalize = [&](bucket_t& bucket, std::size_t init_win, std::size_t min_win)
+    auto penalize = [&](bucket_t& bucket, std::string_view key, std::size_t init_win, std::size_t min_win)
     {
         if (bucket.window == 0) bucket.window = init_win;
         if (bucket.last_shrink == std::chrono::steady_clock::time_point{} ||
@@ -241,11 +279,22 @@ auto google_rate_limiter_t::record_rate_limit(const std::string& project, const 
             bucket.window = std::max(min_win, bucket.window / 2);
             bucket.success_streak = 0;
         }
+        // A refusal that arrives after the wait is over is one more in a row: the
+        // next wait is twice as long. Refusals of requests that were sent before
+        // the wait began arrive while it lasts; they only hold it until a second
+        // after the last of them, as every refusal did before.
+        std::chrono::milliseconds cooldown = std::max<std::chrono::milliseconds>(retry_after, std::chrono::seconds{ 1 });
+        if (now >= bucket.cooldown_until)
+        {
+            if (bucket.refusals < 16) ++bucket.refusals;
+            cooldown = std::max(cooldown, backoff_wait(bucket.refusals, key, m_config.backoff_max));
+        }
         if (now + cooldown > bucket.cooldown_until)
             bucket.cooldown_until = now + cooldown;
     };
-    if (!account.empty()) penalize(m_accounts[account], m_config.sa_init, m_config.sa_min);
-    if (project_scoped && !project.empty()) penalize(m_projects[project], m_config.proj_init, m_config.proj_min);
+    if (!account.empty()) penalize(m_accounts[account], account, m_config.sa_init, m_config.sa_min);
+    if ((project_scoped || m_config.account_limit_holds_project) && !project.empty())
+        penalize(m_projects[project], project, m_config.proj_init, m_config.proj_min);
 }
 
 auto google_rate_limiter_t::record_quota_exhausted(const std::string& project, const std::string& account,
@@ -308,6 +357,7 @@ auto google_rate_limiter_t::health(const std::string& project, const std::string
         {
             out.window = b.window ? b.window : init_win;
             out.inflight = b.inflight;
+            out.refusals = b.refusals;
         }
     };
     if (!project.empty()) apply(m_projects, project, m_config.proj_init, false);
@@ -721,11 +771,8 @@ auto google_easy_t::record_rate_limit_feedback(bool succeeded) -> void
     }
     else if (cls == http_error_class_t::rate_limited)
     {
-        const bool project_scoped = (reason == "rateLimitExceeded" || reason == "dailyLimitExceeded" ||
-                                     reason == "sharingRateLimitExceeded" ||
-                                     (m_response_code == 429 && reason.empty()));
         m_rate_limiter->record_rate_limit(proj, addr, retry_after().value_or(std::chrono::seconds{ 1 }),
-                                          project_scoped);
+                                          rate_limit_project_wide(m_response_code, reason));
     }
     else if (cls == http_error_class_t::quota_exhausted)
     {

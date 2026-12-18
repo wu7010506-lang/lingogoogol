@@ -107,15 +107,16 @@ namespace
     // What the limiter currently allows, for judging a real server.
     auto limiter_text(const storage_session_t& session) -> std::string
     {
-        std::size_t window{}, busy{}, cooling{};
+        std::size_t window{}, busy{}, cooling{}, backing_off{};
         for (const auto& [address, unused] : session.accounts)
         {
             const auto health = google_rate_limiter_t::instance().health(account_project(address), address);
             window += health.window;
             busy += health.inflight;
             cooling += health.in_cooldown || health.quota_exhausted || health.auth_degraded;
+            backing_off += health.refusals >= 2;
         }
-        return std::format("window={} inflight={} cooling={}", window, busy, cooling);
+        return std::format("window={} inflight={} cooling={} backoff={}", window, busy, cooling, backing_off);
     }
 
     // Reproduces the window's frame loop: a fixed time budget per frame on the
@@ -137,6 +138,8 @@ namespace
         std::vector<google_easy_t> idle(workers);
         result_t result;
         const auto start = clock_type::now();
+        // For lining up the seconds below with the times in http.log.
+        std::println("START {} {:%FT%T}", task->m_type, std::chrono::system_clock::now());
         const auto cpu_start = process_cpu(), gui_start = thread_cpu();
         const auto bytes_start = raw_bytes.load();
         auto next = start, report = start + std::chrono::seconds{1};
@@ -252,6 +255,23 @@ int main(int argc, char** argv)
             lgo::init_logfile("http.log");
         }
         google_batch_t::gzip_enabled_set(options.number("gzip", 1) != 0);
+        // --policy compares how refused accounts wait: v1 as before 2026-12-18 (one
+        // second, the whole project), v2 one second for the account alone, v3 (the
+        // default) twice as long for each refusal in a row.
+        {
+            google_rate_limiter_t::config_t limits{};
+            const auto policy = options.text("policy", "v3");
+            if (policy != "v1" && policy != "v2" && policy != "v3") throw std::runtime_error{"--policy v1, v2 or v3"};
+            if (policy != "v3") limits.backoff_max = std::chrono::milliseconds{ 1000 };
+            limits.account_limit_holds_project = policy == "v1";
+            limits.backoff_max = std::chrono::milliseconds{
+                options.count("backoff-max-ms", static_cast<std::size_t>(limits.backoff_max.count())) };
+            limits.sa_init = options.count("sa-init", limits.sa_init);
+            limits.sa_max = options.count("sa-max", limits.sa_max);
+            google_rate_limiter_t::instance().configure(limits);
+            std::println("POLICY {} backoff_max={}ms holds_project={} sa_init={} sa_max={}", policy,
+                         limits.backoff_max.count(), limits.account_limit_holds_project, limits.sa_init, limits.sa_max);
+        }
         // A client that starts again after a crash continues with what it finds.
         if (live.empty() && !std::filesystem::exists("started"))
         {
@@ -271,11 +291,31 @@ int main(int argc, char** argv)
                 credentials.emplace_back(std::format("sa{:02}@bench-p{}.iam.gserviceaccount.com", i, i % projects), pem);
         }
         else
-            for (const auto& entry : storage_service_accounts(live))
+        {
+            auto entries = storage_service_accounts(live);
+            // --half 0 or 1: every other project of those with more than one account,
+            // so that two clients can compare settings at the same time without
+            // sharing a project.
+            if (const auto half = options.number("half", -1); half >= 0)
+            {
+                std::map<std::string, std::size_t> sizes;
+                for (const auto& entry : entries) ++sizes[account_project(entry.address)];
+                std::vector<std::string> shared;
+                for (const auto& [project, size] : sizes)
+                    if (size > 1) shared.push_back(project);
+                std::erase_if(entries, [&](const auto& entry)
+                {
+                    const auto at = std::ranges::find(shared, account_project(entry.address));
+                    return at == shared.end() || static_cast<double>((at - shared.begin()) % 2) != half;
+                });
+                std::println("HALF {}: {} accounts", half, entries.size());
+            }
+            for (const auto& entry : entries)
                 // The registry names the files as seen from the installation.
                 credentials.emplace_back(entry.address, nlohmann::json::parse(storage_read(
                     std::filesystem::absolute(live).parent_path() / lgo::utf8_path(entry.account_path)))
                     .at("private_key").get<std::string>());
+        }
         if (credentials.empty()) throw std::runtime_error{"No accounts."};
         std::atomic_bool close{};
         auto session = std::make_shared<storage_session_t>();

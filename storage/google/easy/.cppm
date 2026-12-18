@@ -32,6 +32,15 @@ export
         std::size_t proj_min{ 2 };
         std::size_t proj_max{ 256 };
         std::chrono::milliseconds shrink_debounce{ 500 };
+        // A refused account that is refused again as soon as its wait is over
+        // waits twice as long the next time, up to this limit; one accepted
+        // request starts it again at one second. Google asks clients to back off
+        // exponentially. Trying again every second kept refused accounts refused:
+        // on 2026-12-18 a third of all requests were refused for a while.
+        std::chrono::milliseconds backoff_max{ 32000 };
+        // Whether a limit on one account holds back every account of its project,
+        // as it did before 2026-12-18. Only for measuring the difference.
+        bool account_limit_holds_project{};
     };
 
     class google_rate_limiter_t
@@ -47,6 +56,7 @@ export
             std::chrono::milliseconds cooldown_remaining{};
             std::size_t window{};
             std::size_t inflight{};
+            std::size_t refusals{};     // of the account, in a row
         };
 
         class lease_t
@@ -85,6 +95,8 @@ export
         explicit google_rate_limiter_t(config_t config);
 
         auto set_clock_for_test(std::function<std::chrono::steady_clock::time_point()> clock_fn) -> void;
+        // For measurements that compare settings: takes effect with the next request.
+        auto configure(config_t config) -> void;
         auto try_acquire(const std::string& project, const std::string& account) -> std::optional<lease_t>;
         auto record_success(const std::string& project, const std::string& account,
                             bool clears_account_quota = false) -> void;
@@ -105,6 +117,7 @@ export
             std::size_t window{};
             std::size_t inflight{};
             std::size_t success_streak{};
+            std::size_t refusals{};
             std::chrono::steady_clock::time_point cooldown_until{};
             std::chrono::steady_clock::time_point last_shrink{};
             std::chrono::steady_clock::time_point quota_exhausted_until{};
